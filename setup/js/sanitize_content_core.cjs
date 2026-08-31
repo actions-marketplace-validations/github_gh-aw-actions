@@ -7,6 +7,37 @@
  */
 
 const { isRepoAllowed } = require("./repo_helpers.cjs");
+const { resolveMatchedCommand } = require("./slash_command_matcher.cjs");
+
+const SAFE_OUTPUTS_URLS_ENV = "GH_AW_SAFE_OUTPUTS_URLS";
+const SAFE_OUTPUTS_URLS_ALLOWED_ONLY = "allowed-only";
+const SAFE_OUTPUTS_URLS_ALLOWED_OR_CODE_REGION = "allowed-or-code-region";
+
+/**
+ * Matches angle-bracket HTTPS autolinks in CommonMark and Slack mrkdwn form:
+ *   <https://example.com/path>
+ *   <https://example.com/path|Slack label>
+ *
+ * Capture groups:
+ *   1: hostname with optional port  ([\w.-]+(?::\d+)?)
+ *   2: optional path                (\/[^\s<>|]*)
+ *   3: optional Slack label         ([^<>]*)
+ *
+ * The path intentionally stops at "|" so that the Slack label is captured
+ * separately.  A bare "|" inside a URL path or query string (valid per
+ * RFC 3986 but uncommon — browsers percent-encode it as %7C) is therefore
+ * treated as the Slack label separator.  This is a known limitation; use
+ * %7C in URLs where a literal "|" must be preserved verbatim.
+ *
+ * The strict hostname pattern ([\w.-]+) deliberately excludes IPv6 literals
+ * and userinfo forms so that those fall through to tag-conversion instead of
+ * being preserved as autolinks.
+ *
+ * Defined at module level (not inside sanitizeUrlDomains) so the RegExp object
+ * is allocated once and reused across calls.  String.prototype.replace resets
+ * lastIndex automatically, so the /g flag is safe here.
+ */
+const angleBracketHttpsAutolinkRegex = /<https:\/\/([\w.-]+(?::\d+)?)(\/[^\s<>|]*)?(?:\|([^<>]*))?>/g;
 
 /**
  * Module-level set to collect redacted URL domains across sanitization calls.
@@ -56,11 +87,19 @@ function writeRedactedDomainsLog(filePath) {
   // Ensure directory exists
   const dir = path.dirname(targetPath);
   if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+    } catch (err) {
+      throw new Error(`Failed to create directory ${dir}: ${String(err)}`, { cause: err });
+    }
   }
 
   // Write domains to file, one per line
-  fs.writeFileSync(targetPath, redactedDomains.join("\n") + "\n");
+  try {
+    fs.writeFileSync(targetPath, redactedDomains.join("\n") + "\n");
+  } catch (err) {
+    throw new Error(`Failed to write file ${targetPath}: ${String(err)}`, { cause: err });
+  }
 
   return targetPath;
 }
@@ -171,17 +210,156 @@ function sanitizeDomainName(domain) {
 }
 
 /**
+ * Character class (as a source fragment) for the delimiters that may introduce a
+ * protocol-relative URL. A "//" is only treated as the start of a URL when it
+ * sits at the start of the string or immediately after one of these, so that
+ * "//" segments inside the path of an absolute URL (e.g.
+ * "https://github.com//issues") are not misread as a new URL.
+ *
+ * Beyond whitespace/bracket/quote, this includes the delimiters that actually
+ * precede a URL in rendered contexts: "<" and "=" for HTML attributes and
+ * CommonMark angle-bracket link destinations (`<img src=//host/x>`,
+ * `[a](<//host/x>)`), and ",", ">", "|" and "`" which separate URLs in prose,
+ * tables and markup. Omitting these left renderable URLs unfiltered.
+ *
+ * Shared by the userinfo-stripping pre-pass and the protocol-relative filtering
+ * pass so the two cannot disagree about what counts as a URL start: if the
+ * strip pass recognized a URL the filter pass did not (or vice versa), a
+ * spoofed host could be normalized into a form that is then trusted.
+ */
+const URL_START_DELIMITERS = "[\\s([{\"'<=,>|`]";
+
+/**
+ * Character class (as a source fragment) matching one character of a URL
+ * authority (the "userinfo@host:port" component).
+ *
+ * The authority ends at the path/query/fragment ("/", "?", "#") and at
+ * whitespace, but it must ALSO end at the delimiters that terminate a URL in
+ * prose and markup. Consuming those was a bypass rather than a cosmetic issue:
+ * with a class of merely [^\s/?#], the authority of the first URL in
+ * "https://x.com,https://github.com@evil.com/" swallowed ",https:", so the
+ * global scan resumed past the second URL's scheme and never stripped its
+ * userinfo — leaving the spoofed host to be read as the allowlisted github.com.
+ * The same applied to adjacent markdown images "![a](//x.com)![b](//host@evil)".
+ */
+const URL_AUTHORITY_CHAR = "[^\\s/?#,()<>[\\]{}\"'`|\\\\]";
+
+/**
+ * Remove the ASCII tab, CR and LF characters that URL parsers discard.
+ *
+ * WHATWG URL parsing strips these from anywhere in a URL before parsing, so
+ * "//github.com\tA@evil.com/x" is fetched as host "evil.com" with the userinfo
+ * "github.comA" — while a regex that treats them as terminators sees only the
+ * allowlisted "github.com". Callers must therefore compare hosts on the
+ * stripped form to match what a browser will actually request.
+ *
+ * @param {string} authority - The raw authority text
+ * @returns {string} The authority with tab/CR/LF removed
+ */
+function stripUrlIgnorableWhitespace(authority) {
+  return authority.replace(/[\t\r\n]/g, "");
+}
+
+/**
+ * Strip URL userinfo (user:password@) from all scheme://... URLs in a string.
+ * This must run before any domain filtering so that credentials embedded in
+ * a URL authority are never passed to the allowlist check or returned to the
+ * caller.
+ *
+ * Examples:
+ *   https://user:REDACTED@example.com/repo.git  →  https://example.com/repo.git
+ *   git://user@example.com/repo.git          →  git://example.com/repo.git
+ *
+ * @param {string} s - The string to process
+ * @returns {string} The string with userinfo removed from all URLs
+ */
+function stripUrlUserinfo(s) {
+  // Capture the authority-like component right after scheme:// - everything
+  // up to the start of the path (/), query (?), fragment (#), or whitespace.
+  //
+  // The scheme quantifier is bounded ({0,30}) rather than unbounded (*). With
+  // an unbounded quantifier, a long run of characters that never resolves to
+  // "://" (e.g. hundreds of thousands of plain letters) forces the scheme
+  // group to greedily consume the whole remainder and then backtrack one
+  // character at a time before the match attempt fails at that start
+  // position - and this repeats at every subsequent start position, giving
+  // O(n^2) behavior on pathological input even though there is no nested
+  // quantifier. Real URL schemes are always short (RFC 3986 examples and IANA
+  // registrations top out well under 30 characters), so bounding the
+  // quantifier keeps this linear without affecting legitimate matches.
+  //
+  // Once captured, look for the LAST "@" within that authority component (in
+  // plain JS, not regex) and drop everything up to and including it. Using
+  // the last "@" ensures chained userinfo values (e.g. "a@b@c@host") are
+  // fully stripped, while stopping the authority match at "?"/"#" ensures an
+  // ordinary URL whose query string happens to contain "@" is left untouched.
+  //
+  // Tab/CR/LF are allowed *inside* the authority and then discarded, because
+  // URL parsers discard them too: without this, "https://github.com\tA@evil.com/"
+  // would present an authority of just the allowlisted "github.com" to the
+  // filter while a browser fetches evil.com. Tolerating them is safe because a
+  // rewrite only happens when the cleaned authority contains "@" — so an
+  // ordinary host that merely happens to be followed by a newline and more
+  // prose is left untouched.
+  // eslint-disable-next-line gh-aw-custom/require-escaped-regexp-interpolation -- URL_START_DELIMITERS/URL_AUTHORITY_CHAR are intentional regex character-class fragments, not user input
+  const schemeUserinfoRegex = new RegExp(`([a-z][a-z0-9+.-]{0,30}://)((?:${URL_AUTHORITY_CHAR}|[\\t\\r\\n])*)`, "gi");
+  return s.replace(schemeUserinfoRegex, (match, scheme, authority) => {
+    const cleaned = stripUrlIgnorableWhitespace(authority);
+    const at = cleaned.lastIndexOf("@");
+    if (at === -1) return match;
+    return scheme + cleaned.slice(at + 1);
+  });
+}
+
+/**
+ * Strip URL userinfo (user:password@) from protocol-relative URLs (//host/path).
+ *
+ * Browsers on an HTTPS page resolve "//host/path" to "https://host/path", so a
+ * protocol-relative URL carries the same userinfo-spoofing risk as an explicit
+ * https:// URL: in "//github.com@evil.com/x" the real host is evil.com, but a
+ * host pattern that stops at "@" would read it as the allowlisted github.com.
+ * stripUrlUserinfo() cannot cover this form because it requires a scheme.
+ *
+ * The "//" is only treated as a protocol-relative URL when it appears at the
+ * start of the string or immediately after a URL-introducing delimiter (see
+ * URL_START_DELIMITERS) — the same anchoring used by the protocol-relative pass
+ * in sanitizeUrlDomains() — so "//" segments inside the path of an absolute URL
+ * (e.g. "https://github.com//issues") are left untouched.
+ *
+ * Backslashes are accepted in the separator position because URL parsers treat
+ * "\" as "/" for special schemes, so "\\github.com@evil.com/x" and
+ * "/\github.com@evil.com/x" both resolve to host evil.com in a browser.
+ *
+ * @param {string} s - The string to process
+ * @returns {string} The string with userinfo removed from protocol-relative URLs
+ */
+function stripProtocolRelativeUserinfo(s) {
+  // eslint-disable-next-line gh-aw-custom/require-escaped-regexp-interpolation -- URL_START_DELIMITERS/URL_AUTHORITY_CHAR are intentional regex character-class fragments, not user input
+  const protoRelativeUserinfoRegex = new RegExp(`(^|${URL_START_DELIMITERS})([/\\\\]{2})((?:${URL_AUTHORITY_CHAR}|[\\t\\r\\n])*)`, "g");
+  return s.replace(protoRelativeUserinfoRegex, (match, prefix, _slashes, authority) => {
+    const cleaned = stripUrlIgnorableWhitespace(authority);
+    const at = cleaned.lastIndexOf("@");
+    if (at === -1) return match;
+    return prefix + "//" + cleaned.slice(at + 1);
+  });
+}
+
+/**
  * Sanitize URL protocols - replace non-https with <sanitized-domain>/redacted
  * @param {string} s - The string to process
  * @returns {string} The string with non-https protocols redacted
  */
 function sanitizeUrlProtocols(s) {
-  // Normalize percent-encoded colons before applying the protocol blocklist.
+  // Strip userinfo (user:password@) from all scheme:// URLs before any other
+  // processing so that credentials never appear in redaction summaries or logs.
+  s = stripUrlUserinfo(s);
+
+  // Normalize percent-encoded colons before applying the protocol filter.
   // This prevents bypasses via javascript%3Aalert(1) (single-encoded),
   // javascript%253Aalert(1) (double-encoded), or deeper nesting.
   // Strategy: iteratively decode %25 -> % (up to 4 passes, which handles
   // encodings up to 5 levels deep) until stable, then decode %3A -> :
-  // so the blocklist regex always sees literal colons.
+  // so the filter regex always sees literal colons.
   let normalized = s;
   // Iteratively decode %25XX (percent-encoded percent signs) one level at a
   // time. 4 passes handles up to 5 encoding levels, which is far beyond the
@@ -197,43 +375,49 @@ function sanitizeUrlProtocols(s) {
   }
   normalized = normalized.replace(/%3[Aa]/gi, ":"); // decode %3A -> :
 
-  // Match common non-https protocols
-  // This regex matches: protocol://domain or protocol:path or incomplete protocol://
-  // Examples: http://, ftp://, file://, data:, javascript:, mailto:, tel:, ssh://, git://
-  // The regex also matches incomplete protocols like "http://" or "ftp://" without a domain
-  // Note: No word boundary check to catch protocols even when preceded by word characters
-  return normalized.replace(/((?:http|ftp|file|ssh|git):\/\/([\w.-]*)(?:[^\s]*)|(?:data|javascript|vbscript|about|mailto|tel):[^\s]+)/gi, (match, _fullMatch, domain) => {
-    // Extract domain for http/ftp/file/ssh/git protocols
-    if (domain) {
-      const domainLower = domain.toLowerCase();
-      const sanitized = sanitizeDomainName(domainLower);
-      const truncated = domainLower.length > 12 ? domainLower.substring(0, 12) + "..." : domainLower;
-      if (typeof core !== "undefined" && core.info) {
-        core.info(`Redacted URL: ${truncated}`);
-      }
-      if (typeof core !== "undefined" && core.debug) {
-        core.debug(`Redacted URL (full): ${match}`);
-      }
-      addRedactedDomain(domainLower);
-      // Return sanitized domain format
-      return sanitized ? `(${sanitized}/redacted)` : "(redacted)";
-    } else {
-      // For other protocols (data:, javascript:, etc.), track the protocol itself
-      const protocolMatch = match.match(/^([^:]+):/);
-      if (protocolMatch) {
-        const protocol = protocolMatch[1] + ":";
-        // Truncate the matched URL for logging (keep first 12 chars + "...")
-        const truncated = match.length > 12 ? match.substring(0, 12) + "..." : match;
-        if (typeof core !== "undefined" && core.info) {
-          core.info(`Redacted URL: ${truncated}`);
-        }
-        if (typeof core !== "undefined" && core.debug) {
-          core.debug(`Redacted URL (full): ${match}`);
-        }
-        addRedactedDomain(protocol);
-      }
+  // ── Step 1: allowlist-based protocol:// filtering ──────────────────────────
+  // Redact every scheme://  URL that is NOT https://.  This covers http://,
+  // ftp://, ssh://, git://, ws://, wss://, smb://, irc://, ldap://, ldaps://,
+  // rtsp://, feed://, and any future schemes — eliminating the class of
+  // blocklist-incompleteness bypasses.
+  //
+  // Regex anchors that protect existing https:// URLs:
+  //   (?<![a-z0-9]) — negative lookbehind: ensures we do not match a suffix of
+  //                   another protocol name (e.g. "ttps://" inside "https://…").
+  //   (?!https://)  — negative lookahead: explicitly excludes https://, which is
+  //                   passed through to sanitizeUrlDomains for domain filtering.
+  let result = normalized.replace(/(?<![a-z0-9])(?!https:\/\/)([a-z][a-z0-9+.-]*)(:\/\/)([\w.-]*)([^\s]*)/gi, (_match, scheme, _slashes, domain, _rest) => {
+    const fullMatch = _match;
+    if (!domain) {
+      // No host present (e.g. "file:///path" or bare "http://"). Use the scheme
+      // (e.g. "file://") as the redacted-domain token so the redaction summary
+      // remains useful without recording an empty-string entry.
+      const truncated = fullMatch.length > 12 ? fullMatch.substring(0, 12) + "..." : fullMatch;
+      core.info(`Redacted URL: ${truncated}`);
+      addRedactedDomain(scheme.toLowerCase() + "://");
       return "(redacted)";
     }
+    const domainLower = domain.toLowerCase();
+    const sanitized = sanitizeDomainName(domainLower);
+    const truncated = domainLower.length > 12 ? domainLower.substring(0, 12) + "..." : domainLower;
+    core.info(`Redacted URL: ${truncated}`);
+    addRedactedDomain(domainLower);
+    return sanitized ? `(${sanitized}/redacted)` : "(redacted)";
+  });
+
+  // ── Step 2: blocklist-based single-colon scheme filtering ───────────────────
+  // For schemes that do not use "//", a targeted blocklist is used because a
+  // fully general single-colon pattern produces too many false positives
+  // (e.g. "key:value" in YAML, "std::vector" in C++, "C:\path" on Windows).
+  return result.replace(/(?:data|javascript|vbscript|about|mailto|tel|magnet):[^\s]+/gi, match => {
+    const protocolMatch = match.match(/^([^:]+):/);
+    if (protocolMatch) {
+      const protocol = protocolMatch[1] + ":";
+      const truncated = match.length > 12 ? match.substring(0, 12) + "..." : match;
+      core.info(`Redacted URL: ${truncated}`);
+      addRedactedDomain(protocol);
+    }
+    return "(redacted)";
   });
 }
 
@@ -244,6 +428,14 @@ function sanitizeUrlProtocols(s) {
  * @returns {string} The string with unknown domains redacted
  */
 function sanitizeUrlDomains(s, allowed) {
+  // Strip userinfo (user:password@) from HTTPS URLs before any domain filtering
+  // so that credentials are never passed to the allowlist check or preserved
+  // in the output for an allowed domain. Protocol-relative URLs (//host/path)
+  // are stripped too, since browsers resolve them to https:// and they are
+  // subject to the same allowlist check below.
+  s = stripUrlUserinfo(s);
+  s = stripProtocolRelativeUserinfo(s);
+
   // Match HTTPS URLs with optional port and path
   // This regex is designed to:
   // 1. Match https:// URIs with explicit protocol
@@ -288,19 +480,33 @@ function sanitizeUrlDomains(s, allowed) {
       // Redact the domain but preserve the protocol and structure for debugging
       const sanitized = sanitizeDomainName(hostname);
       const truncated = hostname.length > 12 ? hostname.substring(0, 12) + "..." : hostname;
-      if (typeof core !== "undefined" && core.info) {
-        core.info(`Redacted URL: ${truncated}`);
-      }
-      if (typeof core !== "undefined" && core.debug) {
-        core.debug(`Redacted URL (full): ${match}`);
-      }
+      core.info(`Redacted URL: ${truncated}`);
       addRedactedDomain(hostname);
       // Return sanitized domain format
       return sanitized ? `(${sanitized}/redacted)` : "(redacted)";
     }
   }
 
-  // First pass: handle explicit https:// URLs
+  // Pass 1: handle angle-bracket autolinks and Slack mrkdwn links as a unit so
+  // later generic URL matching does not consume the trailing ">" or "|label".
+  //
+  // Capture groups from angleBracketHttpsAutolinkRegex:
+  //   1: hostnameWithPort
+  //   2: optional path (stops before "|")
+  //   3: optional Slack label (everything after "|" up to ">", may contain spaces)
+  //
+  // If the domain is disallowed the label text is preserved alongside the
+  // redacted URL so that the author's visible link text is not silently lost.
+  s = s.replace(angleBracketHttpsAutolinkRegex, (match, hostnameWithPort, path = "", label = "") => {
+    const url = `https://${hostnameWithPort}${path}`;
+    const filtered = applyDomainFilter(url, hostnameWithPort);
+    if (filtered === url) return match; // allowed — preserve original angle-bracket form
+    // Disallowed — redact URL but preserve label text if present so the author's
+    // visible link text is not silently lost.
+    return label ? `${filtered}|${label}` : filtered;
+  });
+
+  // Pass 2: handle remaining explicit https:// URLs
   s = s.replace(httpsUrlRegex, (match, hostnameWithPort) => applyDomainFilter(match, hostnameWithPort));
 
   // Second pass: handle protocol-relative URLs (//hostname/path).
@@ -313,53 +519,130 @@ function sanitizeUrlDomains(s, allowed) {
   // The path stop-condition (?!\/\/) stops before the next protocol-relative URL
   // (analogous to how the httpsUrlRegex stops before the next https:// URL).
   // Capture groups:
+  // Second pass: handle protocol-relative URLs (//hostname/path).
+  // Browsers on HTTPS pages resolve these to https://, so they must be subject
+  // to the same domain allowlist check as explicit https:// URLs.
+  // We only treat // as a protocol-relative URL when it appears at the start of
+  // the string or immediately after a URL-introducing delimiter. The delimiter
+  // set is shared with the userinfo-stripping pre-pass (URL_START_DELIMITERS)
+  // so the two passes cannot disagree about where a URL begins. This avoids
+  // matching // segments inside the path of an allowed https:// URL, such as
+  // "https://github.com//issues".
+  // The separator accepts backslashes ("\\host", "/\host") because URL parsers
+  // treat "\" as "/" for special schemes, so those forms reach the same host.
+  // The path stop-condition (?!\/\/) stops before the next protocol-relative URL
+  // (analogous to how the httpsUrlRegex stops before the next https:// URL).
+  // Capture groups:
   //   1: prefix (start-of-string or delimiter)
-  //   2: full protocol-relative URL (starting with //)
+  //   2: separator (// or a backslash variant)
   //   3: hostname (and optional port)
   //   4: optional path
-  const protoRelativeUrlRegex = /(^|[\s([{"'])(\/\/([\w.-]+(?::\d+)?)(\/(?:(?!\/\/)[^\s,])*)?)/gi;
+  // eslint-disable-next-line gh-aw-custom/require-escaped-regexp-interpolation -- URL_START_DELIMITERS/URL_AUTHORITY_CHAR are intentional regex character-class fragments, not user input
+  const protoRelativeUrlRegex = new RegExp(`(^|${URL_START_DELIMITERS})([/\\\\]{2})([\\w.-]+(?::\\d+)?)((?:/(?:(?![/\\\\]{2})[^\\s,])*)?)`, "gi");
 
-  s = s.replace(protoRelativeUrlRegex, (match, prefix, url, hostnameWithPort) => prefix + applyDomainFilter(url, hostnameWithPort));
+  s = s.replace(protoRelativeUrlRegex, (match, prefix, _separator, hostnameWithPort, path = "") => {
+    // Normalize the separator to "//" so a backslash form can never survive as
+    // an allowed URL in a shape the regex would not re-examine.
+    const url = `//${hostnameWithPort}${path}`;
+    return prefix + applyDomainFilter(url, hostnameWithPort);
+  });
 
   return s;
 }
 
 /**
- * Neutralizes commands at the start of text by wrapping them in backticks
+ * Creates a code-span wrapper whose delimiter length does not occur in the input.
+ * This prevents surrounding attacker-controlled backticks from pairing with the
+ * sanitizer's delimiters and exposing the wrapped token in rendered Markdown.
+ * @param {string} s - The complete string being processed
+ * @returns {(text: string, before?: string, after?: string) => string} A render-safe inline-code wrapper
+ */
+function createRenderSafeCodeSpanWrapper(s) {
+  const usedDelimiterLengths = new Set(Array.from(s.matchAll(/`+/g), match => match[0].length));
+  let delimiterLength = 1;
+  while (usedDelimiterLengths.has(delimiterLength)) {
+    delimiterLength++;
+  }
+  // Do not let an attacker inflate every replacement by supplying progressively
+  // longer backtick runs. HTML code elements provide the same inert rendering
+  // without a delimiter whose length depends on the input.
+  if (delimiterLength > 16) {
+    return text => `<code>${text.replace(/[&<>"']/g, character => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character])}</code>`;
+  }
+  const delimiter = "`".repeat(delimiterLength);
+  return (text, before = "", after = "") => {
+    const leadingSeparator = before.endsWith("`") ? " " : "";
+    const trailingSeparator = after.startsWith("`") ? " " : "";
+    return `${leadingSeparator}${delimiter}${text}${delimiter}${trailingSeparator}`;
+  };
+}
+
+/**
+ * Neutralizes commands at the start of text by wrapping them in a render-safe code span.
+ * Reads all command names from GH_AW_COMMANDS (JSON array).
  * @param {string} s - The string to process
  * @returns {string} The string with neutralized commands
  */
 function neutralizeCommands(s) {
-  const commandName = process.env.GH_AW_COMMAND;
-  if (!commandName) {
+  /** @type {string[]} */
+  let commandNames = [];
+
+  const commandsJSON = process.env.GH_AW_COMMANDS;
+  if (commandsJSON) {
+    try {
+      const parsed = JSON.parse(commandsJSON);
+      if (Array.isArray(parsed)) {
+        commandNames = parsed.filter(c => typeof c === "string" && c.length > 0);
+      }
+    } catch {
+      // Invalid JSON — ignored, no commands to neutralize.
+    }
+  }
+
+  if (commandNames.length === 0) {
     return s;
   }
 
-  // Escape special regex characters in command name
-  const escapedCommand = commandName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const leadingWhitespace = s.match(/^\s*/)?.[0] ?? "";
+  const remainder = s.slice(leadingWhitespace.length);
+  const wrapInCodeSpan = createRenderSafeCodeSpanWrapper(s);
+  const matchedCommand = resolveMatchedCommand(remainder, commandNames);
+  if (matchedCommand) {
+    const escapedCommand = matchedCommand.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return s.replace(new RegExp(`^(\\s*)/(${escapedCommand})\\b`, "i"), (match, whitespace, command, offset, input) => `${whitespace}${wrapInCodeSpan(`/${command}`, "", input[offset + match.length])}`);
+  }
 
-  // Neutralize /command at the start of text (with optional leading whitespace)
-  // Only match at the start of the string or after leading whitespace
-  return s.replace(new RegExp(`^(\\s*)/(${escapedCommand})\\b`, "i"), "$1`/$2`");
+  for (const name of commandNames) {
+    if (name.endsWith("*")) {
+      continue;
+    }
+    const escapedCommand = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const result = s.replace(new RegExp(`^(\\s*)/(${escapedCommand})\\b`, "i"), (match, whitespace, command, offset, input) => `${whitespace}${wrapInCodeSpan(`/${command}`, "", input[offset + match.length])}`);
+    if (result !== s) {
+      return result;
+    }
+  }
+
+  return s;
 }
 
 /**
- * Neutralizes ALL @mentions by wrapping them in backticks
+ * Neutralizes ALL @mentions by wrapping them in render-safe code spans.
  * This is the core version without any filtering
  * @param {string} s - The string to process
  * @returns {string} The string with neutralized mentions
  */
 function neutralizeAllMentions(s) {
-  // Replace @name or @org/team outside code with `@name`
-  // No filtering - all mentions are neutralized
-  // Changed [^\w`] to [^A-Za-z0-9`] to include underscore as a valid preceding character
-  // This prevents bypass patterns like "test_@user" from escaping sanitization
-  return s.replace(/(^|[^A-Za-z0-9`])@([A-Za-z0-9](?:[A-Za-z0-9_-]{0,37}[A-Za-z0-9])?(?:\/[A-Za-z0-9._-]+)?)/g, (m, p1, p2) => {
-    // Log when a mention is escaped to help debug issues
-    if (typeof core !== "undefined" && core.info) {
-      core.info(`Escaped mention: @${p2} (not in allowed list)`);
-    }
-    return `${p1}\`@${p2}\``;
+  const wrapInCodeSpan = createRenderSafeCodeSpanWrapper(s);
+  return applyToNonCodeRegions(s, (segment, regionBefore = "", regionAfter = "") => {
+    // No filtering - all mentions outside matched code regions are neutralized.
+    // Use an explicit ASCII class so underscores before mentions remain covered.
+    return segment.replace(/(^|[^A-Za-z0-9])@([A-Za-z0-9](?:[A-Za-z0-9_-]{0,37}[A-Za-z0-9])?(?:\/[A-Za-z0-9._-]+)?)/g, (match, prefix, alias, offset) => {
+      core.info(`Escaped mention: @${alias} (not in allowed list)`);
+      const before = prefix || (offset === 0 ? regionBefore : "");
+      const after = segment[offset + match.length] || (offset + match.length === segment.length ? regionAfter : "");
+      return `${prefix}${wrapInCodeSpan(`@${alias}`, before, after)}`;
+    });
   });
 }
 
@@ -391,8 +674,11 @@ function getFencedCodeRanges(s) {
     const lineEnd = i < lines.length - 1 ? lineContentEnd + 1 : lineContentEnd;
 
     if (!inBlock) {
-      const m = trimmed.match(/^(`{3,}|~{3,})/);
-      if (m) {
+      // CommonMark permits at most three leading spaces. Backtick fence info
+      // strings cannot contain backticks; such lines may instead contain an
+      // inline code span followed by prose that still requires sanitization.
+      const m = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+      if (m && (m[1][0] !== "`" || !m[2].includes("`"))) {
         inBlock = true;
         blockStart = pos;
         fenceChar = m[1][0];
@@ -401,8 +687,9 @@ function getFencedCodeRanges(s) {
     } else {
       // A closing fence: same character, at least as long, only whitespace after
       const fc = fenceChar === "`" ? "\\`" : "~";
-      const closingRegex = new RegExp(`^[${fc}]{${fenceLen},}\\s*$`);
-      if (closingRegex.test(trimmed)) {
+      // eslint-disable-next-line gh-aw-custom/require-escaped-regexp-interpolation -- `fc` is an already regex-escaped fence character and `fenceLen` is a numeric quantifier
+      const closingRegex = new RegExp(`^ {0,3}[${fc}]{${fenceLen},}\\s*$`);
+      if (closingRegex.test(line)) {
         ranges.push([blockStart, lineEnd]);
         inBlock = false;
         blockStart = -1;
@@ -428,11 +715,13 @@ function getFencedCodeRanges(s) {
  * non-code text; inline code spans are preserved verbatim.
  *
  * @param {string} text - The text to process (should not contain fenced code blocks)
- * @param {function(string): string} fn - Transformation to apply to non-code portions
+ * @param {(s: string, before?: string, after?: string) => string} fn - Transformation to apply to non-code portions
+ * @param {string} [outerBefore] - Character immediately before this text segment
+ * @param {string} [outerAfter] - Character immediately after this text segment
  * @returns {string} The processed text
  */
-function applyFnOutsideInlineCode(text, fn) {
-  if (!text) return fn(text || "");
+function applyFnOutsideInlineCode(text, fn, outerBefore = "", outerAfter = "") {
+  if (!text) return fn(text || "", outerBefore, outerAfter);
 
   const parts = [];
   let i = 0;
@@ -477,7 +766,8 @@ function applyFnOutsideInlineCode(text, fn) {
     if (closeIdx !== -1) {
       // Valid inline code span found: apply fn to the text before it, then keep the code span
       if (textStart < btStart) {
-        parts.push(fn(text.slice(textStart, btStart)));
+        const before = textStart > 0 ? text[textStart - 1] : outerBefore;
+        parts.push(fn(text.slice(textStart, btStart), before, text[btStart]));
       }
       parts.push(text.slice(btStart, closeIdx + btCount));
       textStart = closeIdx + btCount;
@@ -488,7 +778,8 @@ function applyFnOutsideInlineCode(text, fn) {
 
   // Apply fn to any remaining non-code text
   if (textStart < text.length) {
-    parts.push(fn(text.slice(textStart)));
+    const before = textStart > 0 ? text[textStart - 1] : outerBefore;
+    parts.push(fn(text.slice(textStart), before, outerAfter));
   }
 
   return parts.join("");
@@ -502,7 +793,7 @@ function applyFnOutsideInlineCode(text, fn) {
  * Falls back to applying fn to the entire string if any parsing error occurs.
  *
  * @param {string} s - Markdown content to process
- * @param {function(string): string} fn - Transformation to apply outside code regions
+ * @param {(s: string, before?: string, after?: string) => string} fn - Transformation to apply outside code regions
  * @returns {string} The content with the transformation applied only outside code regions
  */
 function applyToNonCodeRegions(s, fn) {
@@ -524,7 +815,7 @@ function applyToNonCodeRegions(s, fn) {
     for (const [start, end] of codeRanges) {
       if (pos < start) {
         // Non-code text before this code block: protect inline code spans
-        parts.push(applyFnOutsideInlineCode(s.slice(pos, start), fn));
+        parts.push(applyFnOutsideInlineCode(s.slice(pos, start), fn, pos > 0 ? s[pos - 1] : "", s[start]));
       }
       // Fenced code block: preserve verbatim
       parts.push(s.slice(start, end));
@@ -533,13 +824,13 @@ function applyToNonCodeRegions(s, fn) {
 
     // Non-code text after the last code block
     if (pos < s.length) {
-      parts.push(applyFnOutsideInlineCode(s.slice(pos), fn));
+      parts.push(applyFnOutsideInlineCode(s.slice(pos), fn, pos > 0 ? s[pos - 1] : "", ""));
     }
 
     return parts.join("");
   } catch (_e) {
     // Fallback: apply fn to the entire string (conservative – redacts more, never less)
-    return fn(s);
+    return fn(s, "", "");
   }
 }
 
@@ -550,15 +841,35 @@ function applyToNonCodeRegions(s, fn) {
  */
 function removeXmlComments(s) {
   // Remove <!-- comment --> and malformed <!--! comment --!>
-  // Consolidated into single atomic regex to prevent intermediate state vulnerabilities
-  // The pattern <!--[\s\S]*?--!?> matches both <!-- ... --> and <!-- ... --!>
-  // Apply repeatedly to handle nested/overlapping patterns that could reintroduce comment markers
-  let previous;
-  do {
-    previous = s;
-    s = s.replace(/<!--[\s\S]*?--!?>/g, "");
-  } while (s !== previous);
-  return s;
+  // Uses a depth-tracking scan to correctly handle nested comment openers such as
+  // <!-- <!-- --> PAYLOAD --> where a lazy regex would only consume the innermost
+  // <!-- --> pair, leaving PAYLOAD visible in the output.
+  let result = "";
+  let commentDepth = 0;
+  let position = 0;
+  while (position < s.length) {
+    const ch = s[position];
+    if (ch === "<" && s.startsWith("<!--", position)) {
+      // Comment opener — increase nesting depth regardless of current depth
+      commentDepth++;
+      position += 4;
+    } else if (commentDepth > 0 && ch === "-" && s.startsWith("--!>", position)) {
+      // Malformed comment closer --!> (only meaningful inside an open comment)
+      commentDepth--;
+      position += 4;
+    } else if (commentDepth > 0 && ch === "-" && s.startsWith("-->", position)) {
+      // Normal comment closer --> (only meaningful inside an open comment)
+      commentDepth--;
+      position += 3;
+    } else {
+      // Include character in output only when outside all comment regions
+      if (commentDepth === 0) {
+        result += ch;
+      }
+      position++;
+    }
+  }
+  return result;
 }
 
 /**
@@ -614,8 +925,9 @@ function neutralizeMarkdownLinkTitles(s) {
  */
 function convertXmlTags(s) {
   // Allow safe HTML tags supported by GitHub Flavored Markdown:
-  // b, blockquote, br, code, details, em, h1–h6, hr, i, li, ol, p, pre, strong, sub, summary, sup, table, tbody, td, th, thead, tr, ul
+  // b, blockquote, br, code, details, em, h1–h6, hr, i, img, li, ol, p, pre, strong, sub, summary, sup, table, tbody, td, th, thead, tr, ul
   // Plus GFM inline tags: abbr, del, ins, kbd, mark, s, span
+  // Note: img on* event handlers and style are stripped by stripDangerousAttributes(); src is covered by sanitizeUrlDomains()
   const allowedTags = [
     "abbr",
     "b",
@@ -633,6 +945,7 @@ function convertXmlTags(s) {
     "h6",
     "hr",
     "i",
+    "img",
     "ins",
     "kbd",
     "li",
@@ -655,6 +968,32 @@ function convertXmlTags(s) {
     "ul",
   ];
 
+  /**
+   * Slack/CommonMark autolinks use angle brackets but are not HTML tags.
+   * Preserve HTTPS forms here so downstream URL filtering can inspect them
+   * without convertXmlTags rewriting them to parentheses first.
+   *
+   * Supported forms:
+   *   <https://example.com/path>
+   *   <https://example.com/path|label>
+   *
+   * @param {string} tagContent
+   * @returns {boolean}
+   */
+  function isHttpsAngleBracketAutolink(tagContent) {
+    // Only match simple hostname forms that sanitizeUrlDomains can parse and
+    // filter.  The hostname must consist of word characters, dots, and hyphens
+    // ([\w.-]+), which excludes:
+    //   - IPv6 literals  e.g. https://[2001:db8::1]/
+    //   - Userinfo forms e.g. https://user@evil.example/
+    // Those forms fall through to the generic tag-conversion path and are
+    // wrapped in parentheses instead of being preserved as autolinks.
+    //
+    // (\/[^\s<>|]*)? — optional path (mirrors angleBracketHttpsAutolinkRegex)
+    // (?:\|[^<>]*)?  — optional Slack label, may contain spaces
+    return /^https:\/\/[\w.-]+(?::\d+)?(\/[^\s<>|]*)?(?:\|[^<>]*)?$/.test(tagContent);
+  }
+
   // First, process CDATA sections specially - convert tags inside them and the CDATA markers
   s = s.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, (match, content) => {
     // Convert tags inside CDATA content
@@ -665,9 +1004,17 @@ function convertXmlTags(s) {
 
   /**
    * Strips dangerous HTML attributes from an allowed tag's content string.
-   * Removes on* event handler attributes (e.g. onclick, ontoggle) and style
-   * attributes in all quoting forms (double-quoted, single-quoted, unquoted, bare).
-   * Safe attributes such as title, class, open, lang, id, etc. are preserved.
+   * Removes on* event handler attributes (e.g. onclick, ontoggle), style,
+   * title, and data-* attributes in all quoting forms (double-quoted,
+   * single-quoted, unquoted, bare).
+   *
+   * title= and data-* are stripped because their values are invisible in
+   * GitHub's rendered markdown (title= appears only as a hover-tooltip;
+   * data-* attributes are stripped by GFM's sanitizer) but arrive at the
+   * agent verbatim in raw text, creating a steganographic injection channel
+   * structurally identical to the one fixed for markdown link titles.
+   *
+   * Safe attributes such as class, open, lang, id, etc. are preserved.
    *
    * Note: `\s+` (requiring at least one whitespace before the attribute name) is
    * intentional — HTML attributes are always separated from the tag name and from
@@ -678,11 +1025,13 @@ function convertXmlTags(s) {
    * @returns {string} Tag content with dangerous attributes removed
    */
   function stripDangerousAttributes(tagContent) {
-    // Match: one-or-more whitespace + (on* | style) + optional =value
+    // Match: one-or-more whitespace-or-slash + (on* | style | title | data-*) + optional =value
     // Value forms: "...", '...', or unquoted (no whitespace / > / quote chars), or bare (no =)
     // The unquoted form excludes >, whitespace, and all quote characters (', ", `) so it
     // cannot consume the closing > of the tag or straddle other attribute values.
-    return tagContent.replace(/\s+(?:on\w+|style)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>"'`]*))?/gi, "");
+    // Using [\s/]+ (instead of \s+) also strips dangerous attributes that are immediately
+    // preceded by a "/" with no space — e.g. the malformed <img/onerror=alert(1) src=x>.
+    return tagContent.replace(/[\s/]+(?:on\w+|style|title|data-[\w-]+)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>"'`]*))?/gi, "");
   }
 
   // Convert opening tags: <tag> or <tag attr="value"> to (tag) or (tag attr="value")
@@ -690,12 +1039,15 @@ function convertXmlTags(s) {
   // Convert self-closing tags: <tag/> or <tag /> to (tag/) or (tag /)
   // But preserve allowed safe tags (with dangerous attributes stripped)
   return s.replace(/<(\/?[A-Za-z!][^>]*?)>/g, (match, tagContent) => {
+    if (isHttpsAngleBracketAutolink(tagContent)) {
+      return match;
+    }
     // Extract tag name from the content (handle closing tags and attributes)
     const tagNameMatch = tagContent.match(/^\/?\s*([A-Za-z][A-Za-z0-9]*)/);
     if (tagNameMatch) {
       const tagName = tagNameMatch[1].toLowerCase();
       if (allowedTags.includes(tagName)) {
-        // Strip dangerous attributes (on* event handlers and style) before preserving
+        // Strip dangerous attributes (on* event handlers, style, title, data-*) before preserving
         const sanitizedContent = stripDangerousAttributes(tagContent);
         return `<${sanitizedContent}>`;
       }
@@ -710,7 +1062,7 @@ function convertXmlTags(s) {
 const MAX_BOT_TRIGGER_REFERENCES = 10;
 
 /**
- * Neutralizes bot trigger phrases by wrapping them in backticks.
+ * Neutralizes bot trigger phrases by wrapping them in render-safe code spans.
  * The first `maxBotMentions` unquoted trigger references are left unchanged;
  * any occurrences beyond that threshold are wrapped in backticks.
  * Already-quoted entries are never re-quoted.
@@ -719,20 +1071,19 @@ const MAX_BOT_TRIGGER_REFERENCES = 10;
  * @returns {string} The string with excess bot triggers neutralized
  */
 function neutralizeBotTriggers(s, maxBotMentions = MAX_BOT_TRIGGER_REFERENCES) {
-  // Match unquoted bot trigger phrases like "fixes #123", "closes #asdfs", etc.
-  // The negative lookbehind (?<!`) skips already-quoted entries.
-  const pattern = /(?<!`)\b(fixes?|closes?|resolves?|fix|close|resolve)\s+#(\w+)/gi;
-  const matches = s.match(pattern);
-  if (!matches || matches.length <= maxBotMentions) {
-    return s;
-  }
+  const pattern = /\b(fixes?|closes?|resolves?|fix|close|resolve)\s+#(\w+)/gi;
   let count = 0;
-  return s.replace(pattern, (match, action, ref) => {
-    count++;
-    if (count <= maxBotMentions) {
-      return match;
-    }
-    return `\`${action} #${ref}\``;
+  const wrapInCodeSpan = createRenderSafeCodeSpanWrapper(s);
+  return applyToNonCodeRegions(s, (segment, regionBefore = "", regionAfter = "") => {
+    return segment.replace(pattern, (match, action, ref, offset) => {
+      count++;
+      if (count <= maxBotMentions) {
+        return match;
+      }
+      const before = segment[offset - 1] || (offset === 0 ? regionBefore : "");
+      const after = segment[offset + match.length] || (offset + match.length === segment.length ? regionAfter : "");
+      return wrapInCodeSpan(`${action} #${ref}`, before, after);
+    });
   });
 }
 
@@ -744,69 +1095,87 @@ function neutralizeBotTriggers(s, maxBotMentions = MAX_BOT_TRIGGER_REFERENCES) {
  * template syntax, but this prevents issues if content is later processed by
  * template engines (Jinja2, Liquid, ERB, JavaScript template literals).
  *
+ * Fenced code blocks (including GitHub suggestion blocks) and inline code spans are
+ * preserved verbatim so that legitimate source content inside code regions is not altered.
+ *
  * @param {string} s - The string to process
- * @returns {string} The string with escaped template delimiters
+ * @returns {string} The string with escaped template delimiters (outside code regions)
  */
 function neutralizeTemplateDelimiters(s) {
   if (!s || typeof s !== "string") {
     return "";
   }
 
-  let result = s;
-  let templatesDetected = false;
+  // Track which template types were detected (outside code regions) for deduped logging.
+  const detectedTypes = new Set();
 
-  // Escape Jinja2/Liquid double curly braces: {{ ... }}
-  // Replace {{ with \{\{ to prevent template evaluation
-  if (/\{\{/.test(result)) {
-    templatesDetected = true;
-    if (typeof core !== "undefined" && core.info) {
-      core.info("Template syntax detected: Jinja2/Liquid double braces {{");
+  /**
+   * Escapes template delimiters in a plain-text segment (no fenced blocks or inline code).
+   * @param {string} text - Plain text to escape
+   * @returns {string} Text with template delimiters escaped
+   */
+  function escapeInText(text) {
+    let result = text;
+
+    // Escape Jinja2/Liquid double curly braces: {{ ... }}
+    // Replace {{ with \{\{ to prevent template evaluation
+    if (/\{\{/.test(result)) {
+      if (!detectedTypes.has("jinja2")) {
+        detectedTypes.add("jinja2");
+        core.info("Template syntax detected: Jinja2/Liquid double braces {{");
+      }
+      result = result.replace(/\{\{/g, "\\{\\{");
     }
-    result = result.replace(/\{\{/g, "\\{\\{");
+
+    // Escape ERB delimiters: <%= ... %>
+    // Replace <%= with \<%= to prevent ERB evaluation
+    if (/<%=/.test(result)) {
+      if (!detectedTypes.has("erb")) {
+        detectedTypes.add("erb");
+        core.info("Template syntax detected: ERB delimiter <%=");
+      }
+      result = result.replace(/<%=/g, "\\<%=");
+    }
+
+    // Escape JavaScript template literal delimiters: ${ ... }
+    // Replace ${ with \$\{ to prevent template literal evaluation
+    if (/\$\{/.test(result)) {
+      if (!detectedTypes.has("js")) {
+        detectedTypes.add("js");
+        core.info("Template syntax detected: JavaScript template literal ${");
+      }
+      result = result.replace(/\$\{/g, "\\$\\{");
+    }
+
+    // Escape Jinja2 comment delimiters: {# ... #}
+    // Replace {# with \{\# to prevent Jinja2 comment evaluation
+    if (/\{#/.test(result)) {
+      if (!detectedTypes.has("jinja2comment")) {
+        detectedTypes.add("jinja2comment");
+        core.info("Template syntax detected: Jinja2 comment {#");
+      }
+      result = result.replace(/\{#/g, "\\{\\#");
+    }
+
+    // Escape Jekyll raw blocks: {% raw %} and {% endraw %}
+    // Replace {% with \{\% to prevent Jekyll directive evaluation
+    if (/\{%/.test(result)) {
+      if (!detectedTypes.has("jekyll")) {
+        detectedTypes.add("jekyll");
+        core.info("Template syntax detected: Jekyll/Liquid directive {%");
+      }
+      result = result.replace(/\{%/g, "\\{\\%");
+    }
+
+    return result;
   }
 
-  // Escape ERB delimiters: <%= ... %>
-  // Replace <%= with \<%= to prevent ERB evaluation
-  if (/<%=/.test(result)) {
-    templatesDetected = true;
-    if (typeof core !== "undefined" && core.info) {
-      core.info("Template syntax detected: ERB delimiter <%=");
-    }
-    result = result.replace(/<%=/g, "\\<%=");
-  }
-
-  // Escape JavaScript template literal delimiters: ${ ... }
-  // Replace ${ with \$\{ to prevent template literal evaluation
-  if (/\$\{/.test(result)) {
-    templatesDetected = true;
-    if (typeof core !== "undefined" && core.info) {
-      core.info("Template syntax detected: JavaScript template literal ${");
-    }
-    result = result.replace(/\$\{/g, "\\$\\{");
-  }
-
-  // Escape Jinja2 comment delimiters: {# ... #}
-  // Replace {# with \{\# to prevent Jinja2 comment evaluation
-  if (/\{#/.test(result)) {
-    templatesDetected = true;
-    if (typeof core !== "undefined" && core.info) {
-      core.info("Template syntax detected: Jinja2 comment {#");
-    }
-    result = result.replace(/\{#/g, "\\{\\#");
-  }
-
-  // Escape Jekyll raw blocks: {% raw %} and {% endraw %}
-  // Replace {% with \{\% to prevent Jekyll directive evaluation
-  if (/\{%/.test(result)) {
-    templatesDetected = true;
-    if (typeof core !== "undefined" && core.info) {
-      core.info("Template syntax detected: Jekyll/Liquid directive {%");
-    }
-    result = result.replace(/\{%/g, "\\{\\%");
-  }
+  // Apply escaping only to non-code regions (skip fenced code blocks and inline code spans).
+  // This preserves the verbatim content of suggestion blocks and other code fences.
+  const result = applyToNonCodeRegions(s, escapeInText);
 
   // Log a summary warning if any template patterns were detected
-  if (templatesDetected && typeof core !== "undefined" && core.warning) {
+  if (detectedTypes.size > 0) {
     core.warning(
       "Template-like syntax detected and escaped. " +
         "This is a defense-in-depth measure to prevent potential template injection " +
@@ -831,9 +1200,7 @@ function buildAllowedGitHubReferences() {
   }
 
   if (allowedRefsEnv === "") {
-    if (typeof core !== "undefined" && core.info) {
-      core.info("GitHub reference filtering: all references will be escaped (GH_AW_ALLOWED_GITHUB_REFS is empty)");
-    }
+    core.info("GitHub reference filtering: all references will be escaped (GH_AW_ALLOWED_GITHUB_REFS is empty)");
     return []; // Empty array means escape all references
   }
 
@@ -841,9 +1208,7 @@ function buildAllowedGitHubReferences() {
     .split(",")
     .map(ref => ref.trim().toLowerCase())
     .filter(ref => ref);
-  if (typeof core !== "undefined" && core.info) {
-    core.info(`GitHub reference filtering: allowed repos = ${refs.join(", ")}`);
-  }
+  core.info(`GitHub reference filtering: allowed repos = ${refs.join(", ")}`);
   return refs;
 }
 
@@ -861,7 +1226,8 @@ function getCurrentRepoSlug() {
 }
 
 /**
- * Neutralizes GitHub references (#123 or owner/repo#456) by wrapping them in backticks
+ * Neutralizes GitHub references (#123 or owner/repo#456) by wrapping them in
+ * render-safe code spans
  * if they reference repositories not in the allowed list.
  * Supports wildcard patterns (e.g., "myorg/*", "*") via isRepoAllowed().
  * @param {string} s - The string to process
@@ -875,40 +1241,35 @@ function neutralizeGitHubReferences(s, allowedRepos) {
   }
 
   const currentRepo = getCurrentRepoSlug();
+  const wrapInCodeSpan = createRenderSafeCodeSpanWrapper(s);
 
   // Expand the special "repo" keyword to the current repo slug and build a Set for isRepoAllowed()
   const allowedSet = new Set(allowedRepos.map(r => (r === "repo" ? currentRepo : r)));
 
-  // Match GitHub references:
-  // - #123 (current repo reference)
-  // - owner/repo#456 (cross-repo reference)
-  // - GH-123 (GitHub shorthand)
-  // Must not be inside backticks or code blocks
-  return s.replace(/(^|[^\w`])(?:([a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?)\/([a-z0-9._-]+))?#(\w+)/gi, (match, prefix, owner, repo, issueNum) => {
-    let targetRepo;
+  return applyToNonCodeRegions(s, (segment, regionBefore = "", regionAfter = "") => {
+    // Match #123 and owner/repo#456 outside matched code regions.
+    return segment.replace(/(^|[^\w])(?:([a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?)\/([a-z0-9._-]+))?#(\w+)/gi, (match, prefix, owner, repo, issueNum, offset) => {
+      let targetRepo;
 
-    if (owner && repo) {
-      // Cross-repo reference: owner/repo#123
-      targetRepo = `${owner}/${repo}`.toLowerCase();
-    } else {
-      // Current repo reference: #123
-      targetRepo = currentRepo;
-    }
-
-    // Check if this repo is allowed using isRepoAllowed (supports wildcard patterns)
-    if (isRepoAllowed(targetRepo, allowedSet)) {
-      return match; // Keep the original reference
-    } else {
-      // Escape the reference
-      const refText = owner && repo ? `${owner}/${repo}#${issueNum}` : `#${issueNum}`;
-
-      // Log when a reference is escaped
-      if (typeof core !== "undefined" && core.info) {
-        core.info(`Escaped GitHub reference: ${refText} (not in allowed list)`);
+      if (owner && repo) {
+        // Cross-repo reference: owner/repo#123
+        targetRepo = `${owner}/${repo}`.toLowerCase();
+      } else {
+        // Current repo reference: #123
+        targetRepo = currentRepo;
       }
 
-      return `${prefix}\`${refText}\``;
-    }
+      // Check if this repo is allowed using isRepoAllowed (supports wildcard patterns)
+      if (isRepoAllowed(targetRepo, allowedSet)) {
+        return match; // Keep the original reference
+      }
+
+      const refText = owner && repo ? `${owner}/${repo}#${issueNum}` : `#${issueNum}`;
+      core.info(`Escaped GitHub reference: ${refText} (not in allowed list)`);
+      const before = prefix || (offset === 0 ? regionBefore : "");
+      const after = segment[offset + match.length] || (offset + match.length === segment.length ? regionAfter : "");
+      return `${prefix}${wrapInCodeSpan(refText, before, after)}`;
+    });
   });
 }
 
@@ -944,8 +1305,10 @@ function applyTruncation(content, maxLength) {
 /**
  * Decodes HTML entities to prevent bypass of @mention detection and to ensure
  * HTML-encoded characters do not persist in sanitized output (e.g. &gt; in titles).
- * Handles named entities (e.g., &commat;, &gt;, &lt;, &amp;), decimal entities (e.g., &#64;),
- * and hex entities (e.g., &#x40;), including double-encoded variants (e.g., &amp;commat;).
+ * Handles named entities (e.g., &commat;, &gt;, &lt;, &amp;, &shy;, &zwnj;, &zwj;,
+ * &lrm;, &rlm;, &ZeroWidthSpace;, &NoBreak;, &af;/&ApplyFunction;, &it;/&InvisibleTimes;,
+ * &ic;/&InvisibleComma;), decimal entities (e.g., &#64;), and hex entities (e.g., &#x40;),
+ * including double-encoded variants (e.g., &amp;commat;).
  *
  * @param {string} text - Input text that may contain HTML entities
  * @returns {string} Text with HTML entities decoded
@@ -970,6 +1333,35 @@ function decodeHtmlEntities(text) {
   result = result.replace(/&(?:amp;)?lt;/gi, "<");
   // &amp; and &amp;amp; → & (decoded after gt/lt so &amp;gt; is already handled above)
   result = result.replace(/&(?:amp;)?amp;/gi, "&");
+
+  // Decode named entities for invisible/formatting characters that are stripped in
+  // hardenUnicodeText Step 3. Without this, the named-entity forms survive entity
+  // decoding and defeat neutralizeAllMentions (e.g. @&shy;user passes the mention
+  // regex because "&" is not in [A-Za-z0-9], then renders as @user in GitHub).
+  // Each entity is decoded to its actual Unicode code point so Step 3 can strip it.
+  // &shy; and &amp;shy; → U+00AD (soft hyphen)
+  result = result.replace(/&(?:amp;)?shy;/gi, "\u00AD");
+  // &zwnj; and &amp;zwnj; → U+200C (zero-width non-joiner)
+  result = result.replace(/&(?:amp;)?zwnj;/gi, "\u200C");
+  // &zwj; and &amp;zwj; → U+200D (zero-width joiner)
+  result = result.replace(/&(?:amp;)?zwj;/gi, "\u200D");
+  // &lrm; and &amp;lrm; → U+200E (left-to-right mark)
+  result = result.replace(/&(?:amp;)?lrm;/gi, "\u200E");
+  // &rlm; and &amp;rlm; → U+200F (right-to-left mark)
+  result = result.replace(/&(?:amp;)?rlm;/gi, "\u200F");
+  // &ZeroWidthSpace; and &amp;ZeroWidthSpace; → U+200B (zero-width space)
+  result = result.replace(/&(?:amp;)?ZeroWidthSpace;/gi, "\u200B");
+  // &NoBreak; and &amp;NoBreak; → U+2060 (word joiner)
+  result = result.replace(/&(?:amp;)?NoBreak;/gi, "\u2060");
+  // &af; / &ApplyFunction; and double-encoded variants → U+2061 (invisible function application)
+  result = result.replace(/&(?:amp;)?(?:af|ApplyFunction);/gi, "\u2061");
+  // &it; / &InvisibleTimes; and double-encoded variants → U+2062 (invisible times)
+  result = result.replace(/&(?:amp;)?(?:it|InvisibleTimes);/gi, "\u2062");
+  // &ic; / &InvisibleComma; and double-encoded variants → U+2063 (invisible separator)
+  result = result.replace(/&(?:amp;)?(?:ic|InvisibleComma);/gi, "\u2063");
+  // &ip; / &InvisiblePlus; and double-encoded variants → U+2064 (invisible plus)
+  // Note: U+2064 is the upper bound of the \u2060-\u2064 range stripped in Step 3.
+  result = result.replace(/&(?:amp;)?(?:ip|InvisiblePlus);/gi, "\u2064");
 
   // Decode decimal entities (including double-encoded variants)
   // &#64; and &amp;#64; → @
@@ -1019,6 +1411,8 @@ const HOMOGLYPH_MAP = {
   "\u0421": "C", // С → C
   "\u0422": "T", // Т → T
   "\u0425": "X", // Х → X
+  "\u0405": "S", // Ѕ → S (Cyrillic Dze)
+  "\u0406": "I", // І → I (Cyrillic Byelorussian-Ukrainian I)
   // --- Cyrillic lowercase → Latin ---
   "\u0430": "a", // а → a
   "\u0435": "e", // е → e
@@ -1085,8 +1479,19 @@ function hardenUnicodeText(text) {
   // These include: zero-width space, zero-width non-joiner, zero-width joiner,
   // left-to-right mark (U+200E), right-to-left mark (U+200F),
   // soft hyphen (U+00AD), combining grapheme joiner (U+034F),
-  // word joiner, and byte order mark
-  result = result.replace(/[\u00AD\u034F\u200B\u200C\u200D\u200E\u200F\u2060\uFEFF]/g, "");
+  // word joiner (U+2060), invisible mathematical operators
+  // (U+2061 FUNCTION APPLICATION, U+2062 INVISIBLE TIMES,
+  //  U+2063 INVISIBLE SEPARATOR, U+2064 INVISIBLE PLUS),
+  // and byte order mark
+  result = result.replace(/[\u00AD\u034F\u200B-\u200F\u2060-\u2064\uFEFF]/g, "");
+
+  // Step 3b: Strip Unicode Tag Characters block (U+E0000–U+E007F, Plane 14).
+  // These 128 Cf-category codepoints have exact 1:1 ASCII equivalents
+  // (e.g. U+E0041 = TAG LATIN CAPITAL LETTER A) and are completely invisible
+  // in all standard renderers including GitHub Markdown, enabling fully
+  // invisible prompt-injection payloads that decode 1:1 to ASCII content.
+  // Represented as surrogate pairs \uDB40\uDC00–\uDB40\uDC7F in JavaScript.
+  result = result.replace(/\uDB40[\uDC00-\uDC7F]/g, "");
 
   // Step 4: Remove bidirectional text override controls
   // These can be used to reverse text direction and create visual spoofs
@@ -1127,6 +1532,11 @@ function sanitizeContentCore(content, maxLength, maxBotMentions) {
     return "";
   }
 
+  // Apply truncation early to avoid running expensive operations on oversized inputs.
+  // This is a pre-pass truncation on raw content; a second truncation pass is applied
+  // later after normalization (which may reduce length via stripping invisible chars).
+  content = applyTruncation(content, maxLength);
+
   // Build list of allowed domains from environment and GitHub context
   const allowedDomains = buildAllowedDomains();
 
@@ -1161,21 +1571,19 @@ function sanitizeContentCore(content, maxLength, maxBotMentions) {
   // Must run before mention neutralization for the same ordering reason as removeXmlComments.
   sanitized = applyToNonCodeRegions(sanitized, neutralizeMarkdownLinkTitles);
 
-  // Neutralize ALL @mentions (no filtering in core version)
-  sanitized = neutralizeAllMentions(sanitized);
-
   // Convert XML tags to parentheses format – skip code blocks and inline code so that
   // type parameters (e.g. VBuffer<float32>) and code containing angle brackets are preserved
   sanitized = applyToNonCodeRegions(sanitized, convertXmlTags);
 
   // URI filtering - replace non-https protocols with "(redacted)"
-  sanitized = sanitizeUrlProtocols(sanitized);
-
-  // Domain filtering for HTTPS URIs
-  sanitized = sanitizeUrlDomains(sanitized, allowedDomains);
+  sanitized = applyURLSanitizationPolicy(sanitized, allowedDomains);
 
   // Apply truncation limits
   sanitized = applyTruncation(sanitized, maxLength);
+
+  // Neutralize ALL @mentions after truncation so a length boundary cannot split
+  // an inserted code-span delimiter and reactivate the mention.
+  sanitized = neutralizeAllMentions(sanitized);
 
   // Neutralize GitHub references if restrictions are configured
   sanitized = neutralizeGitHubReferences(sanitized, allowedGitHubRefs);
@@ -1196,6 +1604,28 @@ function sanitizeContentCore(content, maxLength, maxBotMentions) {
   return sanitized.trim();
 }
 
+/**
+ * Apply URL sanitization using configured safe-outputs URL policy.
+ * @param {string} content
+ * @param {string[]} allowedDomains
+ * @returns {string}
+ */
+function applyURLSanitizationPolicy(content, allowedDomains) {
+  const urlPolicy = process.env[SAFE_OUTPUTS_URLS_ENV] || SAFE_OUTPUTS_URLS_ALLOWED_ONLY;
+  if (urlPolicy === SAFE_OUTPUTS_URLS_ALLOWED_OR_CODE_REGION) {
+    // Preserve fenced/inline code regions (including ```suggestion blocks) verbatim.
+    // This avoids corrupting patch payloads while still sanitizing prose.
+    let sanitized = applyToNonCodeRegions(content, sanitizeUrlProtocols);
+    sanitized = applyToNonCodeRegions(sanitized, s => sanitizeUrlDomains(s, allowedDomains));
+    return sanitized;
+  }
+  // Default policy ("allowed-only"): sanitize URLs in all content regions,
+  // including fenced and inline code spans.
+  let sanitized = sanitizeUrlProtocols(content);
+  sanitized = sanitizeUrlDomains(sanitized, allowedDomains);
+  return sanitized;
+}
+
 module.exports = {
   sanitizeContentCore,
   getRedactedDomains,
@@ -1209,6 +1639,9 @@ module.exports = {
   sanitizeDomainName,
   sanitizeUrlProtocols,
   sanitizeUrlDomains,
+  applyURLSanitizationPolicy,
+  createRenderSafeCodeSpanWrapper,
+  getFencedCodeRanges,
   neutralizeCommands,
   neutralizeGitHubReferences,
   removeXmlComments,

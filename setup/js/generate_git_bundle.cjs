@@ -7,10 +7,14 @@
 // allowlist check is required in this handler.
 
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 
 const { getErrorMessage } = require("./error_helpers.cjs");
-const { execGitSync, getGitAuthEnv } = require("./git_helpers.cjs");
+const { generateGitPatch } = require("./generate_git_patch.cjs");
+const { ensureOriginRemoteTrackingRef, execGitSync } = require("./git_helpers.cjs");
+const { isAncestorCommit, describeGitFailure } = require("./git_patch_utils.cjs");
+const { normalizeCommitSHA } = require("./commit_sha_helpers.cjs");
 const { ERR_SYSTEM } = require("./error_codes.cjs");
 
 /**
@@ -54,7 +58,7 @@ function sanitizeBranchNameForBundle(branchName) {
  * @param {string} branchName - The branch name
  * @returns {string} The full bundle file path
  */
-function getBundlePath(branchName) {
+function getBundlePathForBranch(branchName) {
   const sanitized = sanitizeBranchNameForBundle(branchName);
   return `/tmp/gh-aw/aw-${sanitized}.bundle`;
 }
@@ -75,7 +79,7 @@ function sanitizeRepoSlugForBundle(repoSlug) {
  * @param {string} repoSlug - The repository slug (owner/repo)
  * @returns {string} The full bundle file path including repo disambiguation
  */
-function getBundlePathForRepo(branchName, repoSlug) {
+function getBundlePathForBranchInRepo(branchName, repoSlug) {
   const sanitizedBranch = sanitizeBranchNameForBundle(branchName);
   const sanitizedRepo = sanitizeRepoSlugForBundle(repoSlug);
   return `/tmp/gh-aw/aw-${sanitizedRepo}-${sanitizedBranch}.bundle`;
@@ -99,6 +103,13 @@ function getBundlePathForRepo(branchName, repoSlug) {
  *   Required for multi-repo scenarios to prevent bundle file collisions.
  * @param {string} [options.token] - GitHub token for git authentication. Falls back to GITHUB_TOKEN env var.
  *   Use this for cross-repo scenarios where a custom PAT with access to the target repo is needed.
+ * @param {string[]} [options.excludedFiles] - Glob patterns for files to exclude from the pushed commit set.
+ *   When set, the bundle is synthesized from the same filtered patch used for validation so the pushed files
+ *   match the validated patch file set.
+ * @param {string} [options.incrementalBaseRef] - Explicit local ref to use as the pre-agent
+ *   PR head in incremental mode (for example refs/remotes/origin/pr-head for fork PR checkouts).
+ * @param {string} [options.incrementalBaseSha] - Explicit commit SHA to use as the pre-agent
+ *   PR head in incremental mode. Takes precedence over incrementalBaseRef when present.
  * @returns {Promise<Object>} Object with bundle info or error
  */
 async function generateGitBundle(branchName, baseBranch, options = {}) {
@@ -106,7 +117,7 @@ async function generateGitBundle(branchName, baseBranch, options = {}) {
   // Support custom cwd for multi-repo scenarios
   const cwd = options.cwd || process.env.GITHUB_WORKSPACE || process.cwd();
 
-  const bundlePath = options.repoSlug ? getBundlePathForRepo(branchName, options.repoSlug) : getBundlePath(branchName);
+  const bundlePath = options.repoSlug ? getBundlePathForBranchInRepo(branchName, options.repoSlug) : getBundlePathForBranch(branchName);
 
   // Validate baseBranch early to avoid confusing git errors (e.g., origin/undefined)
   if (typeof baseBranch !== "string" || baseBranch.trim() === "") {
@@ -128,11 +139,17 @@ async function generateGitBundle(branchName, baseBranch, options = {}) {
   // Ensure /tmp/gh-aw directory exists
   const bundleDir = path.dirname(bundlePath);
   if (!fs.existsSync(bundleDir)) {
-    fs.mkdirSync(bundleDir, { recursive: true });
+    try {
+      fs.mkdirSync(bundleDir, { recursive: true });
+    } catch (err) {
+      throw new Error(`${ERR_SYSTEM}: Failed to create directory ${bundleDir}: ${getErrorMessage(err)}`, { cause: err });
+    }
   }
 
   let bundleGenerated = false;
+  /** @type {any} */
   let errorMessage = null;
+  /** @type {any} */
   let baseCommitSha = null;
 
   try {
@@ -148,23 +165,47 @@ async function generateGitBundle(branchName, baseBranch, options = {}) {
 
         if (mode === "incremental") {
           // INCREMENTAL MODE (for push_to_pull_request_branch):
-          // Only include commits that are new since origin/branchName.
-          debugLog(`Strategy 1 (incremental): Fetching origin/${branchName}`);
-          const fetchEnv = { ...process.env, ...getGitAuthEnv(options.token) };
-
-          try {
-            execGitSync(["fetch", "origin", "--", `${branchName}:refs/remotes/origin/${branchName}`], { cwd, env: fetchEnv });
-            baseRef = `origin/${branchName}`;
-            debugLog(`Strategy 1 (incremental): Successfully fetched, baseRef=${baseRef}`);
-          } catch (fetchError) {
-            debugLog(`Strategy 1 (incremental): Fetch failed - ${getErrorMessage(fetchError)}, checking for existing remote tracking ref`);
+          // Only include commits that are new since the pre-agent PR head. Prefer an
+          // explicit baseline captured by checkout_pr_branch.cjs (refs/pull/N/head
+          // fetched to origin/pr-head), because fork PR heads are not branches in the
+          // base repository's origin namespace and origin/<branchName> may refer to a
+          // same-named base-repo branch.
+          const explicitIncrementalBaseSha = normalizeCommitSHA(options.incrementalBaseSha);
+          const explicitIncrementalBaseRef = typeof options.incrementalBaseRef === "string" ? options.incrementalBaseRef.trim() : "";
+          if (explicitIncrementalBaseSha || explicitIncrementalBaseRef) {
+            const candidateBaseRef = explicitIncrementalBaseSha || explicitIncrementalBaseRef;
+            debugLog(`Strategy 1 (incremental): Using explicit PR-head baseline ${candidateBaseRef}`);
             try {
-              execGitSync(["show-ref", "--verify", "--quiet", `refs/remotes/origin/${branchName}`], { cwd });
+              baseRef = execGitSync(["rev-parse", "--verify", `${candidateBaseRef}^{commit}`], { cwd }).trim();
+            } catch (baselineError) {
+              errorMessage =
+                `Cannot generate incremental bundle: explicit PR-head baseline ${candidateBaseRef} is not present in checkout '${cwd}'. ` +
+                `Ensure the PR checkout step completed and fetched refs/pull/<number>/head before calling push_to_pull_request_branch.`;
+              debugLog(`Strategy 1 (incremental): explicit PR-head baseline failed: ${getErrorMessage(baselineError)}`);
+              return {
+                success: false,
+                error: errorMessage,
+                bundlePath,
+              };
+            }
+          } else {
+            // Backward-compatible fallback for same-repository PRs and existing callers:
+            // try origin/branchName locally, then a single network fetch attempt.
+            debugLog(`Strategy 1 (incremental): Resolving origin/${branchName}`);
+            const incrementalRefResult = ensureOriginRemoteTrackingRef(branchName, { cwd, token: options.token, suppressLogs: true });
+            if (incrementalRefResult.exists) {
               baseRef = `origin/${branchName}`;
-              debugLog(`Strategy 1 (incremental): Using existing remote tracking ref as fallback, baseRef=${baseRef}`);
-            } catch (refCheckError) {
-              debugLog(`Strategy 1 (incremental): No existing remote tracking ref found (${getErrorMessage(refCheckError)}), failing`);
-              errorMessage = `Cannot generate incremental bundle: failed to fetch origin/${branchName} and no existing remote tracking ref found. Fetch error: ${getErrorMessage(fetchError)}`;
+              if (incrementalRefResult.fetched) {
+                debugLog(`Strategy 1 (incremental): Fetched origin/${branchName} from remote, baseRef=${baseRef}`);
+              } else {
+                debugLog(`Strategy 1 (incremental): Using existing remote tracking ref, baseRef=${baseRef}`);
+              }
+            } else {
+              debugLog(`Strategy 1 (incremental): origin/${branchName} not present locally and remote fetch failed (${incrementalRefResult.fetchError ? getErrorMessage(incrementalRefResult.fetchError) : "no error"}), failing`);
+              errorMessage =
+                `Cannot generate incremental bundle: no pre-agent PR-head baseline was available for branch '${branchName}' in checkout '${cwd}'. ` +
+                `Tried refs/remotes/origin/${branchName}, but it is not present and could not be fetched from origin. ` +
+                `For fork PRs, ensure the workflow PR checkout step ran first so refs/pull/<number>/head is recorded as the bundle baseline; checkout.fetch cannot fetch fork branches from the base repository.`;
               return {
                 success: false,
                 error: errorMessage,
@@ -182,24 +223,32 @@ async function generateGitBundle(branchName, baseBranch, options = {}) {
             debugLog(`Strategy 1 (full): Using existing origin/${branchName} as baseRef`);
           } catch {
             debugLog(`Strategy 1 (full): origin/${branchName} not found, trying merge-base with ${defaultBranch}`);
-            let hasLocalDefaultBranch = false;
-            try {
-              execGitSync(["show-ref", "--verify", "--quiet", `refs/remotes/origin/${defaultBranch}`], { cwd });
-              hasLocalDefaultBranch = true;
-              debugLog(`Strategy 1 (full): origin/${defaultBranch} exists locally`);
-            } catch {
-              debugLog(`Strategy 1 (full): origin/${defaultBranch} not found locally, attempting fetch`);
-              try {
-                const fullFetchEnv = { ...process.env, ...getGitAuthEnv(options.token) };
-                execGitSync(["fetch", "origin", "--", defaultBranch], { cwd, env: fullFetchEnv });
-                hasLocalDefaultBranch = true;
-                debugLog(`Strategy 1 (full): Successfully fetched origin/${defaultBranch}`);
-              } catch (fetchErr) {
-                debugLog(`Strategy 1 (full): Fetch failed - ${getErrorMessage(fetchErr)} (will try other strategies)`);
+            const defaultBranchRefResult = ensureOriginRemoteTrackingRef(defaultBranch, { cwd, token: options.token, suppressLogs: true });
+            const hasLocalDefaultBranch = defaultBranchRefResult.exists;
+            if (hasLocalDefaultBranch) {
+              if (defaultBranchRefResult.fetched) {
+                debugLog(`Strategy 1 (full): fetched origin/${defaultBranch} from remote`);
+              } else {
+                debugLog(`Strategy 1 (full): origin/${defaultBranch} exists locally`);
               }
+            } else {
+              debugLog(
+                `Strategy 1 (full): origin/${defaultBranch} not present locally and remote fetch failed (likely private repo without credentials in MCP server). Add ${JSON.stringify(defaultBranch)} to checkout.fetch to enable this strategy. Falling through to Strategy 2.`
+              );
             }
 
-            if (hasLocalDefaultBranch) {
+            // When the workflow runs from a ref that is not contained in the default
+            // branch (e.g. a workflow_dispatch on a feature branch), the merge-base with
+            // the default branch is far behind the checked-out commit: the bundle would
+            // then carry the dispatched branch's own commits instead of only the agent's,
+            // and on a partial clone it needs base-side objects that were never fetched.
+            // GITHUB_SHA is the commit the agent started from and is fully local.
+            const dispatchedSha = normalizeCommitSHA(githubSha);
+            const branchTipSha = execGitSync(["rev-parse", branchName], { cwd }).trim();
+            if (hasLocalDefaultBranch && dispatchedSha && dispatchedSha !== branchTipSha && isAncestorCommit(dispatchedSha, branchName, cwd) && !isAncestorCommit(dispatchedSha, `origin/${defaultBranch}`, cwd)) {
+              baseRef = dispatchedSha;
+              debugLog(`Strategy 1 (full): GITHUB_SHA ${dispatchedSha} is not contained in origin/${defaultBranch} (non-default-branch run); using it as the bundle base instead of the merge-base`);
+            } else if (hasLocalDefaultBranch) {
               baseRef = execGitSync(["merge-base", "--", `origin/${defaultBranch}`, branchName], { cwd }).trim();
               debugLog(`Strategy 1 (full): Computed merge-base: ${baseRef}`);
             } else {
@@ -219,8 +268,59 @@ async function generateGitBundle(branchName, baseBranch, options = {}) {
 
         if (commitCount > 0) {
           // Generate bundle from the determined base to the branch
-          // git bundle create <file> <range> creates a bundle with the commit range
-          execGitSync(["bundle", "create", bundlePath, `${baseRef}..${branchName}`], { cwd });
+          // git bundle create <file> <range> creates a bundle with the commit range.
+          // In incremental mode, also exclude origin/<defaultBranch> when present so
+          // a "merge base branch into PR branch" workflow does not re-embed upstream
+          // commits that the remote already has.
+          if (Array.isArray(options.excludedFiles) && options.excludedFiles.length > 0) {
+            const patchResult = await generateGitPatch(branchName, baseBranch, options);
+            if (!patchResult.success) {
+              return {
+                success: false,
+                error: patchResult.error || "Failed to generate filtered patch for bundle synthesis",
+                bundlePath,
+              };
+            }
+
+            const tempWorktree = fs.mkdtempSync(path.join(os.tmpdir(), "gh-aw-filtered-bundle-"));
+            // Repository hooks (post-checkout, pre-applypatch, ...) must not run for these
+            // internal synthesis operations: a repository configured for Git LFS (or any other
+            // hook requiring tooling absent from the safe-outputs environment) would otherwise
+            // fail `git worktree add` / `git am` and make a valid branch look unusable.
+            const tempHooksDir = fs.mkdtempSync(path.join(os.tmpdir(), "gh-aw-filtered-bundle-hooks-"));
+            const noHooksArgs = ["-c", `core.hooksPath=${tempHooksDir}`];
+            try {
+              execGitSync([...noHooksArgs, "worktree", "add", "--detach", tempWorktree, baseCommitSha], { cwd });
+              execGitSync([...noHooksArgs, "am", "--3way", patchResult.patchPath], { cwd: tempWorktree });
+              execGitSync([...noHooksArgs, "bundle", "create", bundlePath, `${baseCommitSha}..HEAD`], { cwd: tempWorktree });
+            } finally {
+              try {
+                execGitSync([...noHooksArgs, "worktree", "remove", "--force", tempWorktree], { cwd });
+              } catch (removeError) {
+                debugLog(`Failed to remove temporary filtered-bundle worktree ${tempWorktree}: ${getErrorMessage(removeError)}`);
+              }
+              fs.rmSync(tempWorktree, { recursive: true, force: true });
+              fs.rmSync(tempHooksDir, { recursive: true, force: true });
+            }
+          } else {
+            const bundleCreateArgs = ["bundle", "create", bundlePath, `${baseRef}..${branchName}`];
+            if (mode === "incremental") {
+              const defaultBranchRefResult = ensureOriginRemoteTrackingRef(defaultBranch, {
+                cwd,
+                token: options.token,
+                suppressLogs: true,
+              });
+              if (defaultBranchRefResult.exists) {
+                bundleCreateArgs.push(`^origin/${defaultBranch}`);
+                debugLog(`Strategy 1 (incremental): excluding origin/${defaultBranch} from bundle prerequisites`);
+              } else {
+                const warningMessage = `Strategy 1 (incremental): origin/${defaultBranch} not present locally and remote fetch failed (likely private repo without credentials in MCP server); bundle will include base-branch history. Add ${JSON.stringify(defaultBranch)} to checkout.fetch to enable this optimisation.`;
+                debugLog(warningMessage);
+                core.warning(warningMessage);
+              }
+            }
+            execGitSync(bundleCreateArgs, { cwd });
+          }
 
           if (fs.existsSync(bundlePath)) {
             const stat = fs.statSync(bundlePath);
@@ -239,12 +339,37 @@ async function generateGitBundle(branchName, baseBranch, options = {}) {
           };
         }
       } catch (branchError) {
-        // Branch does not exist locally
-        debugLog(`Strategy 1: Branch '${branchName}' does not exist locally - ${getErrorMessage(branchError)}`);
+        // Strategy 1 failed. Determine branch existence from local refs only so a
+        // network/auth failure (e.g. a lazy blob fetch on a partial clone) is never
+        // reported as a missing local branch.
+        let branchExistsLocally = false;
+        try {
+          execGitSync(["rev-parse", "--verify", "--quiet", `refs/heads/${branchName}`], { cwd, suppressLogs: true });
+          branchExistsLocally = true;
+        } catch {
+          // Branch really is absent from the local refs — probe failure is ignored.
+        }
+        const branchErrorMessage = describeGitFailure(getErrorMessage(branchError), cwd);
+        if (branchExistsLocally) {
+          debugLog(`Strategy 1: Failed to generate bundle for branch '${branchName}' (branch exists locally) - ${branchErrorMessage}`);
+        } else {
+          debugLog(`Strategy 1: Branch '${branchName}' does not exist locally - ${branchErrorMessage}`);
+        }
         if (mode === "incremental") {
+          if (branchExistsLocally) {
+            return {
+              success: false,
+              error: `Cannot generate incremental bundle for branch ${branchName} in checkout '${cwd}': ${branchErrorMessage}`,
+              bundlePath,
+            };
+          }
           return {
             success: false,
-            error: `Branch ${branchName} does not exist locally. Cannot generate incremental bundle.`,
+            error:
+              `Branch ${branchName} does not exist locally in checkout '${cwd}'. ` +
+              "Cannot generate incremental bundle. Possible causes: " +
+              `(1) you have not checked out '${branchName}' yet (for example: git checkout -b ${branchName} --track origin/${branchName}); ` +
+              "(2) the tool is running in the wrong repository checkout. Ensure GITHUB_WORKSPACE points to the repository that contains this pull request branch.",
             bundlePath,
           };
         }
@@ -288,15 +413,34 @@ async function generateGitBundle(branchName, baseBranch, options = {}) {
               // refs/heads/<branchName> — required by create_pull_request.cjs when applying the bundle.
               let rangeEnd = "HEAD";
               if (branchName) {
+                // Check whether the current branch already IS branchName.
+                // `git branch -f` refuses to update the currently checked-out branch
+                // ("cannot force update the branch used by worktree"), which would cause
+                // rangeEnd to fall back to "HEAD" and produce a bundle with only a HEAD
+                // ref instead of refs/heads/<branchName>.  This is the common case when
+                // a worker agent checks out the new branch, commits on it, and then calls
+                // create_pull_request — HEAD is already pointing to branchName.
+                let currentBranch = "";
                 try {
-                  // Use -f (force) to overwrite any stale local branch from previous runs,
-                  // since Strategy 1 verified the named branch does not exist as a proper local ref.
-                  // Use -- so a branch name beginning with "-" is not parsed as another option.
-                  execGitSync(["branch", "-f", "--", branchName, "HEAD"], { cwd });
+                  currentBranch = execGitSync(["rev-parse", "--abbrev-ref", "HEAD"], { cwd }).trim();
+                } catch {
+                  // Unable to determine current branch; fall through to git branch -f attempt.
+                }
+
+                if (currentBranch === branchName) {
                   rangeEnd = branchName;
-                  debugLog(`Strategy 2: Created local branch '${branchName}' pointing to HEAD for bundle ref`);
-                } catch (branchErr) {
-                  debugLog(`Strategy 2: Could not create branch '${branchName}': ${getErrorMessage(branchErr)}, using HEAD`);
+                  debugLog(`Strategy 2: HEAD is already on '${branchName}', using as range end directly`);
+                } else {
+                  try {
+                    // Use -f (force) to overwrite any stale local branch from previous runs,
+                    // since Strategy 1 verified the named branch does not exist as a proper local ref.
+                    // Use -- so a branch name beginning with "-" is not parsed as another option.
+                    execGitSync(["branch", "-f", "--", branchName, "HEAD"], { cwd });
+                    rangeEnd = branchName;
+                    debugLog(`Strategy 2: Created local branch '${branchName}' pointing to HEAD for bundle ref`);
+                  } catch (branchErr) {
+                    debugLog(`Strategy 2: Could not create branch '${branchName}': ${getErrorMessage(branchErr)}, using HEAD`);
+                  }
                 }
               }
               execGitSync(["bundle", "create", bundlePath, `${githubSha}..${rangeEnd}`], { cwd });
@@ -343,7 +487,7 @@ async function generateGitBundle(branchName, baseBranch, options = {}) {
                     break;
                   }
                 } catch {
-                  // Try next ref
+                  // Merge-base failed for this ref — ignored, try next ref.
                 }
               }
 
@@ -376,7 +520,16 @@ async function generateGitBundle(branchName, baseBranch, options = {}) {
 
   // Check if bundle was generated and has content
   if (bundleGenerated && fs.existsSync(bundlePath)) {
-    const stat = fs.statSync(bundlePath);
+    let stat;
+    try {
+      stat = fs.statSync(bundlePath);
+    } catch (err) {
+      return {
+        success: false,
+        error: `Failed to inspect generated bundle ${bundlePath}: ${getErrorMessage(err)}`,
+        bundlePath,
+      };
+    }
     const bundleSize = stat.size;
 
     if (bundleSize === 0) {
@@ -409,8 +562,8 @@ async function generateGitBundle(branchName, baseBranch, options = {}) {
 
 module.exports = {
   generateGitBundle,
-  getBundlePath,
-  getBundlePathForRepo,
+  getBundlePathForBranch,
+  getBundlePathForBranchInRepo,
   sanitizeBranchNameForBundle,
   sanitizeRepoSlugForBundle,
 };

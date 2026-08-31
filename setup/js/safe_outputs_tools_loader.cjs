@@ -6,6 +6,100 @@ const { validateTargetRepo, parseAllowedRepos, getDefaultTargetRepo } = require(
 const fs = require("fs");
 
 /**
+ * Check whether a schema enforces strict object keys.
+ * @param {any} inputSchema - Tool input schema
+ * @returns {boolean} True when additional properties are disallowed
+ */
+function isStrictSchema(inputSchema) {
+  if (!inputSchema || typeof inputSchema !== "object") {
+    return false;
+  }
+  if (inputSchema.additionalProperties !== false) {
+    return false;
+  }
+  const { properties } = inputSchema;
+  return !!properties && typeof properties === "object" && !Array.isArray(properties);
+}
+
+/**
+ * Strip unknown keys from tool arguments when schema is strict.
+ * @param {any} args - Tool call arguments
+ * @param {any} inputSchema - Tool input schema
+ * @param {(keys: string[]) => void} [onUnknownKeysStripped] - Optional callback for stripped keys
+ * @returns {any} Sanitized args
+ */
+function sanitizeArgsBySchema(args, inputSchema, onUnknownKeysStripped) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    return args;
+  }
+  if (!isStrictSchema(inputSchema)) {
+    return args;
+  }
+
+  const allowedKeys = new Set(Object.keys(inputSchema.properties));
+  const sanitizedArgs = {};
+  const strippedKeys = [];
+  for (const [key, value] of Object.entries(args)) {
+    if (allowedKeys.has(key)) {
+      sanitizedArgs[key] = value;
+    } else {
+      strippedKeys.push(key);
+    }
+  }
+  if (strippedKeys.length > 0 && typeof onUnknownKeysStripped === "function") {
+    onUnknownKeysStripped(strippedKeys);
+  }
+  return sanitizedArgs;
+}
+
+/**
+ * Map from safe-outputs config key to the tool-definition metadata field that marks a
+ * dynamically generated tool belonging to that config key. Such tools are named after their
+ * target (e.g. a tool named `my_workflow` for the `call_workflow` config key), so they cover
+ * the config key even though their name differs from it.
+ * @type {Record<string, string>}
+ */
+const DYNAMIC_TOOL_METADATA_BY_CONFIG_KEY = {
+  dispatch_workflow: "_workflow_name",
+  dispatch_repository: "_dispatch_repository_tool",
+  call_workflow: "_call_workflow_name",
+};
+
+/**
+ * Safe-outputs config keys that never correspond to an agent-facing tool: handler-only output
+ * types produced by other handlers, and global configuration knobs.
+ * @type {Set<string>}
+ */
+const NON_TOOL_CONFIG_KEYS = new Set(["create_report_incomplete_issue", "create_missing_tool_issue", "create_missing_data_issue", "mentions", "max_bot_mentions"]);
+
+/**
+ * Check whether a config key is already covered by a dynamically generated tool that was
+ * renamed after its target workflow/tool (identified by tool metadata rather than by name).
+ * @param {Array} tools - Array of tool definitions
+ * @param {string} normalizedKey - Normalized config key
+ * @returns {boolean} True when a tool of the same family is already defined
+ */
+function isConfigKeyCoveredByDynamicTool(tools, normalizedKey) {
+  const metadataKey = DYNAMIC_TOOL_METADATA_BY_CONFIG_KEY[normalizedKey];
+  if (!metadataKey) {
+    return false;
+  }
+  if (metadataKey === "_workflow_name" || metadataKey === "_call_workflow_name") {
+    return tools.some(tool => tool && hasValidWorkflowMetadataName(tool[metadataKey]));
+  }
+  return tools.some(tool => tool && tool[metadataKey]);
+}
+
+/**
+ * Check whether workflow metadata name is a non-empty string after trimming.
+ * @param {any} workflowName
+ * @returns {boolean}
+ */
+function hasValidWorkflowMetadataName(workflowName) {
+  return typeof workflowName === "string" && workflowName.trim().length > 0;
+}
+
+/**
  * Load tools from tools.json file
  * @param {Object} server - The MCP server instance for logging
  * @returns {Array} Array of tool definitions
@@ -68,33 +162,55 @@ function loadTools(server) {
  * Attach handlers to tools
  * @param {Array} tools - Array of tool definitions
  * @param {Object} handlers - Object containing handler functions
+ * @param {{ debug?: Function }} [logger] - Optional logger
  * @returns {Array} Tools with handlers attached
  */
-function attachHandlers(tools, handlers) {
+function attachHandlers(tools, handlers, logger) {
   const handlerMap = {
+    create_issue: handlers.createIssueHandler,
     create_pull_request: handlers.createPullRequestHandler,
     push_to_pull_request_branch: handlers.pushToPullRequestBranchHandler,
     push_repo_memory: handlers.pushRepoMemoryHandler,
     upload_asset: handlers.uploadAssetHandler,
     upload_artifact: handlers.uploadArtifactHandler,
+    upload_code_coverage: handlers.uploadCodeCoverageHandler,
     create_project: handlers.createProjectHandler,
     add_comment: handlers.addCommentHandler,
+    create_pull_request_review_comment: handlers.createPullRequestReviewCommentHandler,
+    submit_pull_request_review: handlers.submitPullRequestReviewHandler,
+    dismiss_pull_request_review: handlers.dismissPullRequestReviewHandler,
+    update_issue: handlers.updateIssueHandler,
+    update_pull_request: handlers.updatePullRequestHandler,
+    close_pull_request: handlers.closePullRequestHandler,
+    merge_pull_request: handlers.mergePullRequestHandler,
+    mark_pull_request_as_ready_for_review: handlers.markPullRequestAsReadyForReviewHandler,
+    add_reviewer: handlers.addReviewerHandler,
+    reply_to_pull_request_review_comment: handlers.replyToPullRequestReviewCommentHandler,
+    close_issue: handlers.closeIssueHandler,
+    add_labels: handlers.addLabelsHandler,
+    remove_labels: handlers.removeLabelsHandler,
+    update_discussion: handlers.updateDiscussionHandler,
+    close_discussion: handlers.closeDiscussionHandler,
   };
 
   tools.forEach(tool => {
     const handler = handlerMap[tool.name];
     if (handler) {
       tool.handler = handler;
+    } else if (typeof handlers.defaultHandler === "function") {
+      tool.handler = handlers.defaultHandler(tool.name);
     }
 
     // Check if this is a dispatch_workflow tool (dynamic tool with workflow metadata)
-    if (tool._workflow_name) {
+    if (hasValidWorkflowMetadataName(tool._workflow_name)) {
       // Create a custom handler that wraps args in inputs and adds workflow_name
-      const workflowName = tool._workflow_name;
+      const workflowName = tool._workflow_name.trim();
       tool.handler = args => {
-        // Wrap args in inputs property to match dispatch_workflow schema
+        const { ref, ...inputs } = args ?? {};
+        // Wrap workflow inputs in inputs and pass dispatch ref as top-level field
         return handlers.defaultHandler("dispatch_workflow")({
-          inputs: args,
+          ...(ref && { ref }),
+          ...(args !== undefined && { inputs }),
           workflow_name: workflowName,
         });
       };
@@ -112,9 +228,9 @@ function attachHandlers(tools, handlers) {
     }
 
     // Check if this is a call_workflow tool (dynamic tool with call workflow metadata)
-    if (tool._call_workflow_name) {
+    if (hasValidWorkflowMetadataName(tool._call_workflow_name)) {
       // Create a custom handler that wraps args in inputs and adds workflow_name
-      const workflowName = tool._call_workflow_name;
+      const workflowName = tool._call_workflow_name.trim();
       tool.handler = args => {
         // Wrap args in inputs property to match call_workflow schema
         return handlers.defaultHandler("call_workflow")({
@@ -122,6 +238,16 @@ function attachHandlers(tools, handlers) {
           workflow_name: workflowName,
         });
       };
+    }
+
+    if (typeof tool.handler === "function" && isStrictSchema(tool.inputSchema)) {
+      const originalHandler = tool.handler;
+      tool.handler = args =>
+        originalHandler(
+          sanitizeArgsBySchema(args, tool.inputSchema, strippedKeys => {
+            logger?.debug?.(`Stripped unknown keys for strict schema tool '${tool.name}': ${JSON.stringify(strippedKeys)}`);
+          })
+        );
     }
   });
 
@@ -137,12 +263,38 @@ function attachHandlers(tools, handlers) {
  * @param {Function} normalizeTool - Function to normalize tool names
  */
 function registerPredefinedTools(server, tools, config, registerTool, normalizeTool) {
+  const toolSafetyWarnings = {
+    add_comment: " This tool records a real comment intent. Do not use it for placeholder comments, auth checks, or probing. Call it only when the final comment body is ready; otherwise use noop or report_incomplete.",
+    create_issue: " This tool records a real issue intent. Do not use it for placeholder titles/bodies, auth checks, or probing. Call it only when the final issue title/body are ready; otherwise use noop or report_incomplete.",
+    create_pull_request: " This tool records a real pull request intent. Do not use it for tests, auth checks, or probing. Call it once only when the final PR title/body/branch are ready; otherwise use noop or report_incomplete.",
+    push_to_pull_request_branch:
+      " This tool records a real PR branch update intent. Do not use it for probe branches, placeholder commit messages, auth checks, or probing. Call it only when the final branch update is ready; otherwise use noop or report_incomplete.",
+  };
+
   tools.forEach(tool => {
     // Check if this is a regular tool matching a config key
     if (Object.keys(config).find(configKey => normalizeTool(configKey) === tool.name)) {
       let toolToRegister = tool;
+      const safetyWarning = toolSafetyWarnings[tool.name];
+      const isCreatePullRequestTool = tool.name === "create_pull_request" && config.create_pull_request;
       // Enrich create_pull_request tool description when target-repo is configured
-      if (tool.name === "create_pull_request" && config.create_pull_request) {
+      if (safetyWarning || isCreatePullRequestTool) {
+        // The handler is a function and cannot be structurally cloned, so it is
+        // separated out and re-attached to the clone below.
+        const { handler, ...cloneableTool } = tool;
+        try {
+          toolToRegister = structuredClone(cloneableTool);
+        } catch (err) {
+          throw new Error("Failed to deep-copy tool " + tool.name + ": " + getErrorMessage(err), { cause: err });
+        }
+        if (handler) {
+          toolToRegister.handler = handler;
+        }
+        if (safetyWarning) {
+          toolToRegister.description += safetyWarning;
+        }
+      }
+      if (isCreatePullRequestTool) {
         const targetRepo = config.create_pull_request["target-repo"];
         if (targetRepo) {
           // Validate the configured target-repo against the allowed-repos list
@@ -154,7 +306,6 @@ function registerPredefinedTools(server, tools, config, registerTool, normalizeT
               server.debug(`WARNING: SEC-005: ${validation.error}`);
             }
           }
-          toolToRegister = JSON.parse(JSON.stringify(tool));
           toolToRegister.description += ` Note: This workflow is configured to create pull requests in '${targetRepo}'. You do not need to specify the repo parameter.`;
           if (toolToRegister.inputSchema && toolToRegister.inputSchema.properties && toolToRegister.inputSchema.properties.repo) {
             toolToRegister.inputSchema.properties.repo.description += ` Configured default: '${targetRepo}'.`;
@@ -167,7 +318,7 @@ function registerPredefinedTools(server, tools, config, registerTool, normalizeT
 
     // Check if this is a dispatch_workflow tool (has _workflow_name metadata)
     // These tools are dynamically generated with workflow-specific names
-    if (tool._workflow_name) {
+    if (hasValidWorkflowMetadataName(tool._workflow_name)) {
       server.debug(`Found dispatch_workflow tool: ${tool.name} (_workflow_name: ${tool._workflow_name})`);
       if (config.dispatch_workflow) {
         server.debug(`  dispatch_workflow config exists, registering tool`);
@@ -199,7 +350,7 @@ function registerPredefinedTools(server, tools, config, registerTool, normalizeT
 
     // Check if this is a call_workflow tool (has _call_workflow_name metadata)
     // These tools are dynamically generated with workflow-specific names
-    if (tool._call_workflow_name) {
+    if (hasValidWorkflowMetadataName(tool._call_workflow_name)) {
       server.debug(`Found call_workflow tool: ${tool.name} (_call_workflow_name: ${tool._call_workflow_name})`);
       if (config.call_workflow) {
         server.debug(`  call_workflow config exists, registering tool`);
@@ -227,8 +378,20 @@ function registerDynamicTools(server, tools, config, outputFile, registerTool, n
   Object.keys(config).forEach(configKey => {
     const normalizedKey = normalizeTool(configKey);
 
-    // Skip if it's already a predefined tool
+    // Skip config keys that are never exposed as agent-facing tools (handler-only output
+    // types and global configuration knobs).
+    if (NON_TOOL_CONFIG_KEYS.has(normalizedKey)) {
+      server.debug(`Skipping generic tool for non-tool config key: ${configKey}`);
+      return;
+    }
+
+    // Skip if it's already a predefined tool, or if a dynamically generated tool named after
+    // its target (identified by metadata) already covers this config key.
     if (server.tools[normalizedKey] || tools.find(t => t.name === normalizedKey)) {
+      return;
+    }
+    if (isConfigKeyCoveredByDynamicTool(tools, normalizedKey)) {
+      server.debug(`Skipping generic tool for '${configKey}': already covered by dynamically generated tool(s)`);
       return;
     }
 
@@ -250,7 +413,11 @@ function registerDynamicTools(server, tools, config, outputFile, registerTool, n
         // Write the entry to the output file in JSONL format
         // CRITICAL: Use JSON.stringify WITHOUT formatting parameters for JSONL format
         // Each entry must be on a single line, followed by a newline character
-        fs.appendFileSync(outputFile, `${JSON.stringify(entry)}\n`);
+        try {
+          fs.appendFileSync(outputFile, `${JSON.stringify(entry)}\n`);
+        } catch (err) {
+          throw new Error(`Failed to append to file ${outputFile}: ${getErrorMessage(err)}`, { cause: err });
+        }
 
         // Use output from safe-job config if available
         const outputText = jobConfig?.output ?? `Safe-job '${configKey}' executed successfully with arguments: ${JSON.stringify(args)}`;

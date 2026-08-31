@@ -11,20 +11,25 @@
 
 const { loadAgentOutput } = require("./load_agent_output.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
-const { ERR_CONFIG, ERR_PARSE, ERR_VALIDATION } = require("./error_codes.cjs");
-const { hasUnresolvedTemporaryIds, replaceTemporaryIdReferences, replaceArtifactUrlReferences, normalizeTemporaryId } = require("./temporary_id.cjs");
+const { ERR_CONFIG, ERR_PARSE, ERR_VALIDATION, SAFE_OUTPUT_E099 } = require("./error_codes.cjs");
+const { classifySafeOutputResult, computeSafeOutputsStatus, isFailedProcessingResult } = require("./safe_outputs_status.cjs");
+const { hasUnresolvedTemporaryIds, replaceTemporaryIdReferences, replaceArtifactUrlReferences, normalizeTemporaryId, extractTemporaryIdReferences, getCreatedTemporaryId } = require("./temporary_id.cjs");
 const { generateMissingInfoSections } = require("./missing_info_formatter.cjs");
 const { setCollectedMissings } = require("./missing_messages_helper.cjs");
 const { writeSafeOutputSummaries } = require("./safe_output_summary.cjs");
-const { getIssuesToAssignCopilot } = require("./create_issue.cjs");
 const { getAssignToAgentAssigned, getAssignToAgentErrors, getAssignToAgentErrorCount, writeAssignToAgentSummary } = require("./assign_to_agent.cjs");
-const { getCreateAgentSessionNumber, getCreateAgentSessionUrl, writeCreateAgentSessionSummary } = require("./create_agent_session.cjs");
-const { createReviewBuffer } = require("./pr_review_buffer.cjs");
+const { createPrReviewBufferRegistry } = require("./pr_review_buffer.cjs");
 const { sanitizeContent } = require("./sanitize_content.cjs");
-const { createManifestLogger, ensureManifestExists, extractCreatedItemFromResult, writeTemporaryIdMapFile } = require("./safe_output_manifest.cjs");
+const { resolveAllowedMentionsFromPayload } = require("./resolve_mentions_from_payload.cjs");
+const { createManifestLogger, ensureManifestExists, extractCreatedItemFromResult, writeTemporaryIdMapFile, writeSafeOutputErrorReport } = require("./safe_output_manifest.cjs");
 const { loadCustomSafeOutputJobTypes, loadCustomSafeOutputScriptHandlers, loadCustomSafeOutputActionHandlers, isStagedMode } = require("./safe_output_helpers.cjs");
 const { emitSafeOutputActionOutputs } = require("./safe_outputs_action_outputs.cjs");
+const { listCommentMemoryFiles, COMMENT_MEMORY_DIR } = require("./comment_memory_helpers.cjs");
+const { checkRateLimitHeadroom } = require("./rate_limit_helpers.cjs");
+const { redactSensitiveConfig } = require("./safe_outputs_config_redact.cjs");
 const nodePath = require("path");
+const fs = require("fs");
+const GITHUB_TOKEN_CONFIG_KEY = "github-token";
 
 /**
  * Handler map configuration
@@ -33,6 +38,7 @@ const nodePath = require("path");
 const HANDLER_MAP = {
   create_issue: "./create_issue.cjs",
   add_comment: "./add_comment.cjs",
+  comment_memory: "./comment_memory.cjs",
   create_discussion: "./create_discussion.cjs",
   close_issue: "./close_issue.cjs",
   close_discussion: "./close_discussion.cjs",
@@ -44,15 +50,19 @@ const HANDLER_MAP = {
   update_release: "./update_release.cjs",
   create_pull_request_review_comment: "./create_pr_review_comment.cjs",
   submit_pull_request_review: "./submit_pr_review.cjs",
+  dismiss_pull_request_review: "./dismiss_pull_request_review.cjs",
   reply_to_pull_request_review_comment: "./reply_to_pr_review_comment.cjs",
   resolve_pull_request_review_thread: "./resolve_pr_review_thread.cjs",
   create_pull_request: "./create_pull_request.cjs",
   push_to_pull_request_branch: "./push_to_pull_request_branch.cjs",
   update_pull_request: "./update_pull_request.cjs",
+  merge_pull_request: "./merge_pull_request.cjs",
   close_pull_request: "./close_pull_request.cjs",
   mark_pull_request_as_ready_for_review: "./mark_pull_request_as_ready_for_review.cjs",
+  approve_workflow_run: "./approve_workflow_run.cjs",
   hide_comment: "./hide_comment.cjs",
   set_issue_type: "./set_issue_type.cjs",
+  set_issue_field: "./set_issue_field.cjs",
   add_reviewer: "./add_reviewer.cjs",
   assign_milestone: "./assign_milestone.cjs",
   assign_to_user: "./assign_to_user.cjs",
@@ -61,6 +71,7 @@ const HANDLER_MAP = {
   create_agent_session: "./create_agent_session.cjs",
   create_code_scanning_alert: "./create_code_scanning_alert.cjs",
   autofix_code_scanning_alert: "./autofix_code_scanning_alert.cjs",
+  create_check_run: "./create_check_run.cjs",
   dispatch_workflow: "./dispatch_workflow.cjs",
   dispatch_repository: "./dispatch_repository.cjs",
   call_workflow: "./call_workflow.cjs",
@@ -75,6 +86,7 @@ const HANDLER_MAP = {
   create_project_status_update: "./create_project_status_update.cjs",
   update_project: "./update_project.cjs",
   upload_artifact: "./upload_artifact.cjs",
+  upload_code_coverage: "./upload_code_coverage.cjs",
 };
 
 /**
@@ -92,6 +104,170 @@ const STANDALONE_STEP_TYPES = new Set(["upload_asset", "noop"]);
  */
 const CODE_PUSH_TYPES = new Set(["push_to_pull_request_branch", "create_pull_request"]);
 
+/** @type {Set<string>} Project-safe-output handlers that should default to GH_AW_PROJECT_GITHUB_TOKEN when no per-handler github-token is configured. */
+const PROJECT_HANDLER_TYPES = new Set(["create_project", "create_project_status_update", "update_project"]);
+
+// Threat-detection warn-mode requirement IDs from safe-outputs specification:
+// - WTD2: Convertible outputs must be mapped to a reviewable type.
+// - WTD3: Non-reviewable outputs must be aborted.
+const WTD2_REQUIREMENT_ID = "WTD2";
+const WTD3_REQUIREMENT_ID = "WTD3";
+
+/**
+ * Safe output types that remain reviewable in threat-detection warn mode.
+ * Reviewable means the handler creates visible artifacts (issues, comments, pull requests, review items)
+ * that humans can inspect before any follow-up automation or merge decision.
+ * If a new safe output type is added:
+ * - place it here when it follows that same review-first model;
+ * - place it in THREAT_WARNING_CONVERTIBLE_TYPES when it must be remapped to a reviewable type;
+ * - place it in THREAT_WARNING_ABORT_TYPES when it performs non-reviewable mutation.
+ * @type {Set<string>}
+ */
+const THREAT_WARNING_REVIEWABLE_TYPES = new Set([
+  "create_issue",
+  "add_comment",
+  "create_pull_request",
+  "comment_memory",
+  "update_issue",
+  "create_discussion",
+  "update_discussion",
+  "update_pull_request",
+  "create_pull_request_review_comment",
+  "submit_pull_request_review",
+  "reply_to_pull_request_review_comment",
+  "create_project_status_update",
+  "update_release",
+  "create_code_scanning_alert",
+  "create_check_run",
+  "create_missing_tool_issue",
+  "missing_tool",
+  "create_missing_data_issue",
+  "missing_data",
+  "create_report_incomplete_issue",
+  "report_incomplete",
+]);
+
+/**
+ * Safe output types that require conversion to a reviewable type in warn mode.
+ * Kept as a Map (instead of a single constant) because multiple convertible mappings
+ * may be added over time as safe output types evolve.
+ * @type {Map<string, string>}
+ */
+const THREAT_WARNING_CONVERTIBLE_TYPES = new Map([["push_to_pull_request_branch", "create_pull_request"]]);
+
+/**
+ * Safe output types that must be aborted in threat-detection warn mode.
+ * These handlers perform non-reviewable state-changing operations (merge/close/assign/dispatch/etc.)
+ * that cannot be safely inspected before execution and are often irreversible after execution.
+ * If a new safe output type performs direct state mutation without a review artifact, classify it here.
+ * @type {Set<string>}
+ */
+const THREAT_WARNING_ABORT_TYPES = new Set([
+  "noop",
+  "close_issue",
+  "link_sub_issue",
+  "close_discussion",
+  "close_pull_request",
+  "merge_pull_request",
+  "mark_pull_request_as_ready_for_review",
+  "approve_workflow_run",
+  "resolve_pull_request_review_thread",
+  "dismiss_pull_request_review",
+  "add_labels",
+  "remove_labels",
+  "add_reviewer",
+  "assign_milestone",
+  "assign_to_agent",
+  "assign_to_user",
+  "unassign_from_user",
+  "hide_comment",
+  "set_issue_type",
+  "set_issue_field",
+  "create_project",
+  "update_project",
+  "upload_asset",
+  "upload_artifact",
+  "upload_code_coverage",
+  "dispatch_workflow",
+  "dispatch_repository",
+  "call_workflow",
+  "autofix_code_scanning_alert",
+  "create_agent_session",
+]);
+
+/**
+ * Resolve threat warning policy for a safe output type.
+ * @param {string} messageType
+ * @returns {{policy: "reviewable" | "convertible" | "abort" | "none", mappedType?: string}}
+ */
+function getThreatWarningPolicy(messageType) {
+  if (THREAT_WARNING_ABORT_TYPES.has(messageType)) {
+    return { policy: "abort" };
+  }
+  const mappedType = THREAT_WARNING_CONVERTIBLE_TYPES.get(messageType);
+  if (mappedType) {
+    return { policy: "convertible", mappedType };
+  }
+  if (THREAT_WARNING_REVIEWABLE_TYPES.has(messageType)) {
+    return { policy: "reviewable" };
+  }
+  // Unknown types return "none". In warning mode this is currently allow-with-warning
+  // to preserve backward compatibility for custom/extension handlers, but new built-in
+  // safe output types should be explicitly classified in one of the policy sets above.
+  return { policy: "none" };
+}
+
+function buildCommentMemoryMessagesFromFiles(existingMessages, config) {
+  if (!config.comment_memory) {
+    return [];
+  }
+
+  const fallbackMemoryId = normalizeCommentMemoryId(config?.comment_memory?.memory_id, "default");
+  const existingMemoryIds = new Set(existingMessages.filter(isCommentMemoryMessage).map(message => normalizeCommentMemoryId(message.memory_id, fallbackMemoryId)));
+
+  const fileEntries = listCommentMemoryFiles(COMMENT_MEMORY_DIR);
+  if (fileEntries.length === 0) {
+    return [];
+  }
+
+  const messages = [];
+  for (const entry of fileEntries) {
+    if (existingMemoryIds.has(entry.memoryId)) {
+      continue;
+    }
+    let body = "";
+    try {
+      body = fs.readFileSync(entry.filePath, "utf8").replace(/\n+$/, "");
+    } catch (error) {
+      core.warning(`Failed to read comment-memory file '${entry.filePath}': ${getErrorMessage(error)}`);
+      continue;
+    }
+    messages.push({
+      type: "comment_memory",
+      memory_id: entry.memoryId,
+      body,
+    });
+  }
+
+  if (messages.length > 0) {
+    core.info(`Loaded ${messages.length} comment_memory message(s) from ${COMMENT_MEMORY_DIR}`);
+  }
+  return messages;
+}
+
+function isCommentMemoryMessage(message) {
+  // memory_id normalization/validation is handled separately in normalizeCommentMemoryId.
+  return message?.type === "comment_memory";
+}
+
+function normalizeCommentMemoryId(memoryId, fallback = "default") {
+  if (typeof memoryId !== "string") {
+    return fallback;
+  }
+  const normalized = memoryId.trim();
+  return normalized.length > 0 ? normalized : fallback;
+}
+
 /**
  * Load configuration for safe outputs
  * Reads configuration from GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG environment variable
@@ -104,11 +280,11 @@ function loadConfig() {
 
   try {
     const config = JSON.parse(process.env.GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG);
-    core.info(`Loaded config from GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: ${JSON.stringify(config)}`);
+    core.info(`Loaded config from GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: ${JSON.stringify(redactSensitiveConfig(config))}`);
     // Normalize config keys: convert hyphens to underscores
     return Object.fromEntries(Object.entries(config).map(([k, v]) => [k.replace(/-/g, "_"), v]));
   } catch (error) {
-    throw new Error(`${ERR_PARSE}: Failed to parse GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: ${getErrorMessage(error)}`);
+    throw new Error(`${ERR_PARSE}: Failed to parse GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: ${getErrorMessage(error)}`, { cause: error });
   }
 }
 
@@ -116,14 +292,58 @@ function loadConfig() {
 const PR_REVIEW_HANDLER_TYPES = new Set(["create_pull_request_review_comment", "submit_pull_request_review"]);
 
 /**
+ * @type {WeakMap<Map<string, Function>, Map<string, string>>} Records why configured handlers failed to
+ * load, keyed by the handler map returned from loadHandlers(). The reasons are surfaced when a message
+ * is skipped because no handler was loaded. Scoping by handler map keeps concurrent loadHandlers()
+ * invocations isolated from each other.
+ */
+const handlerLoadErrorsByHandlerMap = new WeakMap();
+
+/**
+ * Wrap a handler so project-safe-output execution can temporarily bind global.github
+ * to the handler-specific authenticated client.
+ *
+ * @param {string} type - Safe-output handler type
+ * @param {Function} messageHandler - Loaded handler function
+ * @param {Object|null} handlerGithubClient - Optional per-handler GitHub client
+ * @returns {Function} Wrapped handler function
+ */
+function wrapWithClientRebinding(type, messageHandler, handlerGithubClient) {
+  if (!PROJECT_HANDLER_TYPES.has(type) || !handlerGithubClient) {
+    return messageHandler;
+  }
+  return async (...args) => {
+    /** @type {any} */
+    const globalState = global;
+    const hadGithub = Object.prototype.hasOwnProperty.call(globalState, "github");
+    const previousGithub = globalState.github;
+    globalState.github = handlerGithubClient;
+    try {
+      return await messageHandler(...args);
+    } finally {
+      if (hadGithub) {
+        globalState.github = previousGithub;
+      } else {
+        delete globalState.github;
+      }
+    }
+  };
+}
+
+/**
  * Load and initialize handlers for enabled safe output types
  * Calls each handler's factory function (main) to get message processors
  * @param {Object} config - Safe outputs configuration
- * @param {Object} prReviewBuffer - Shared PR review buffer instance
+ * @param {Object} prReviewBufferRegistry - PR review buffer registry instance
+ * @param {string[]} [resolvedAllowedMentionAliases] - Pre-resolved mention aliases shared across handlers
  * @returns {Promise<Map<string, Function>>} Map of type to message handler function
  */
-async function loadHandlers(config, prReviewBuffer) {
+async function loadHandlers(config, prReviewBufferRegistry, resolvedAllowedMentionAliases = []) {
   const messageHandlers = new Map();
+
+  /** @type {Map<string, string>} */
+  const handlerLoadErrors = new Map();
+  handlerLoadErrorsByHandlerMap.set(messageHandlers, handlerLoadErrors);
 
   core.info("Loading and initializing safe output handlers based on configuration...");
 
@@ -137,12 +357,32 @@ async function loadHandlers(config, prReviewBuffer) {
           // Call the factory function with config to get the message handler
           const handlerConfig = { ...(config[type] || {}) };
 
-          // Inject shared PR review buffer into handlers that need it
-          if (PR_REVIEW_HANDLER_TYPES.has(type)) {
-            handlerConfig._prReviewBuffer = prReviewBuffer;
+          if (PROJECT_HANDLER_TYPES.has(type) && !handlerConfig[GITHUB_TOKEN_CONFIG_KEY] && process.env.GH_AW_PROJECT_GITHUB_TOKEN) {
+            handlerConfig[GITHUB_TOKEN_CONFIG_KEY] = process.env.GH_AW_PROJECT_GITHUB_TOKEN;
           }
 
-          const messageHandler = await handlerModule.main(handlerConfig);
+          // Pass top-level mentions policy through so handlers can preserve
+          // the same allowed mention aliases used during collection.
+          if (handlerConfig.mentions == null && config.mentions != null) {
+            handlerConfig.mentions = config.mentions;
+          }
+          if (handlerConfig.mentions != null && handlerConfig.allowedMentionAliases == null && Array.isArray(resolvedAllowedMentionAliases)) {
+            handlerConfig.allowedMentionAliases = resolvedAllowedMentionAliases;
+          }
+
+          // Inject shared PR review buffer registry into handlers that need it
+          if (PR_REVIEW_HANDLER_TYPES.has(type)) {
+            handlerConfig._prReviewBufferRegistry = prReviewBufferRegistry;
+          }
+
+          /** @type {any|null} */
+          let handlerGithubClient = null;
+          /** @type {any} */
+          const globalState = global;
+          if (handlerConfig[GITHUB_TOKEN_CONFIG_KEY] && typeof globalState.getOctokit === "function") {
+            handlerGithubClient = globalState.getOctokit(handlerConfig[GITHUB_TOKEN_CONFIG_KEY]);
+          }
+          const messageHandler = await handlerModule.main(handlerConfig, handlerGithubClient);
 
           if (typeof messageHandler !== "function") {
             // This is a fatal error - the handler is misconfigured
@@ -152,9 +392,10 @@ async function loadHandlers(config, prReviewBuffer) {
             throw error;
           }
 
-          messageHandlers.set(type, messageHandler);
+          messageHandlers.set(type, wrapWithClientRebinding(type, messageHandler, handlerGithubClient));
           core.info(`✓ Loaded and initialized handler for: ${type}`);
         } else {
+          handlerLoadErrors.set(type, "handler module does not export a main function");
           core.warning(`Handler module ${type} does not export a main function`);
         }
       } catch (error) {
@@ -164,6 +405,7 @@ async function loadHandlers(config, prReviewBuffer) {
           throw error;
         }
         // For other errors (e.g., module not found), log warning and continue
+        handlerLoadErrors.set(type, errorMessage);
         core.warning(`Failed to load handler for ${type}: ${errorMessage}`);
       }
     } else {
@@ -208,11 +450,13 @@ async function loadHandlers(config, prReviewBuffer) {
             core.info(`✓ Loaded and initialized custom script handler for: ${scriptType}`);
           }
         } else {
+          handlerLoadErrors.set(scriptType, "custom script module does not export a main function");
           core.warning(`Custom script handler module ${scriptType} does not export a main function — skipping`);
         }
       } catch (error) {
         // Non-fatal: log a warning and continue loading the remaining handlers. A broken
         // custom script should not prevent built-in or other custom handlers from running.
+        handlerLoadErrors.set(scriptType, getErrorMessage(error));
         core.warning(`Failed to load custom script handler for ${scriptType}: ${getErrorMessage(error)} — this handler will be skipped`);
       }
     }
@@ -239,9 +483,11 @@ async function loadHandlers(config, prReviewBuffer) {
             core.info(`✓ Loaded and initialized custom action handler for: ${actionType}`);
           }
         } else {
+          handlerLoadErrors.set(actionType, "custom action module does not export a main function");
           core.warning(`Custom action handler module does not export a main function — skipping ${actionType}`);
         }
       } catch (error) {
+        handlerLoadErrors.set(actionType, getErrorMessage(error));
         core.warning(`Failed to load custom action handler for ${actionType}: ${getErrorMessage(error)} — this handler will be skipped`);
       }
     }
@@ -317,6 +563,266 @@ function formatManifestLogMessage(item) {
   return `📝 Manifest: logged ${item.type}`;
 }
 
+function logCreatedItemFromResult(onItemCreated, messageType, result) {
+  if (!onItemCreated) {
+    return;
+  }
+  if (Array.isArray(result)) {
+    for (const item of result) {
+      const createdItem = extractCreatedItemFromResult(messageType, item);
+      if (createdItem) {
+        core.info(formatManifestLogMessage(createdItem));
+        onItemCreated(createdItem);
+      }
+    }
+    return;
+  }
+  const createdItem = extractCreatedItemFromResult(messageType, result);
+  if (createdItem) {
+    core.info(formatManifestLogMessage(createdItem));
+    onItemCreated(createdItem);
+  }
+}
+
+/**
+ * Retroactively mark buffered review results as failed when the finalization POST fails.
+ * Both submit_pull_request_review and create_pull_request_review_comment return
+ * success:true during message processing (they only buffer), so the failure must be
+ * reflected here to ensure the Processing Summary shows the correct counts.
+ *
+ * @param {Array<{type: string, success: boolean, error?: string}>} results - Processing results to mutate
+ * @param {string} errorMessage - Error message to attach to the rolled-back results
+ */
+function rollbackReviewResults(results, errorMessage) {
+  for (const r of results) {
+    if ((r.type === "submit_pull_request_review" || r.type === "create_pull_request_review_comment") && r.success === true) {
+      r.success = false;
+      r.error = `Review finalization failed: ${errorMessage}`;
+    }
+  }
+}
+
+/**
+ * Roll back processing results for a specific PR when its review finalization fails.
+ * Matches results by repo and pull_request_number. Falls back to rolling back all
+ * review results when no results carry per-PR identifiers.
+ *
+ * @param {Array<{type: string, success: boolean, error?: string, repo?: string, pull_request_number?: number, result?: {repo?: string, pull_request_number?: number}}>} results
+ * @param {string} repo - Repository slug (owner/repo)
+ * @param {number} prNumber - Pull request number
+ * @param {string} errorMessage - Error message to attach to the rolled-back results
+ */
+function rollbackReviewResultsForPR(results, repo, prNumber, errorMessage) {
+  // processMessages wraps each handler result under r.result, so per-PR identifiers
+  // are nested there. Fall back to top-level for backward compatibility with callers
+  // that pass raw handler results directly.
+  const prResults = results.filter(
+    r => (r.type === "submit_pull_request_review" || r.type === "create_pull_request_review_comment") && r.success === true && (r.result?.repo ?? r.repo) === repo && (r.result?.pull_request_number ?? r.pull_request_number) === prNumber
+  );
+  if (prResults.length > 0) {
+    for (const r of prResults) {
+      r.success = false;
+      r.error = `Review finalization failed: ${errorMessage}`;
+    }
+  } else {
+    // No results carry per-PR identifiers (e.g. legacy submit_pr_review results without repo/pull_request_number).
+    // Fall back to rolling back all buffered review results for this run.
+    core.warning(`rollbackReviewResultsForPR: no results matched ${repo}#${prNumber} — falling back to rolling back all review results`);
+    for (const r of results) {
+      if ((r.type === "submit_pull_request_review" || r.type === "create_pull_request_review_comment") && r.success === true) {
+        r.success = false;
+        r.error = `Review finalization failed: ${errorMessage}`;
+      }
+    }
+  }
+}
+
+/**
+ * Mark buffered review results as skipped when the PR is locked and submission was
+ * soft-skipped (success:true, skipped:true). Both submit_pull_request_review and
+ * create_pull_request_review_comment handlers buffer during message processing, so
+ * the skip must be back-propagated here so the Processing Summary reflects the actual
+ * outcome (skipped) rather than a misleading success count.
+ *
+ * @param {Array<{type: string, success: boolean, skipped?: boolean, skipReason?: string}>} results - Processing results to mutate
+ * @param {string} skipReason - Human-readable reason for the skip
+ */
+function skipReviewResults(results, skipReason) {
+  for (const r of results) {
+    if ((r.type === "submit_pull_request_review" || r.type === "create_pull_request_review_comment") && r.success === true) {
+      r.skipped = true;
+      r.skipReason = skipReason;
+    }
+  }
+}
+
+/**
+ * Mark buffered review results for a specific PR as skipped.
+ *
+ * @param {Array<{type: string, success: boolean, skipped?: boolean, skipReason?: string, repo?: string, pull_request_number?: number, result?: {repo?: string, pull_request_number?: number}}>} results
+ * @param {string} repo - Repository slug (owner/repo)
+ * @param {number} prNumber - Pull request number
+ * @param {string} skipReason - Human-readable reason for the skip
+ */
+function skipReviewResultsForPR(results, repo, prNumber, skipReason) {
+  for (const r of results) {
+    // processMessages wraps each handler result under r.result, so per-PR identifiers
+    // are nested there. Fall back to top-level for backward compatibility with callers
+    // that pass raw handler results directly.
+    if ((r.type === "submit_pull_request_review" || r.type === "create_pull_request_review_comment") && r.success === true && (r.result?.repo ?? r.repo) === repo && (r.result?.pull_request_number ?? r.pull_request_number) === prNumber) {
+      r.skipped = true;
+      r.skipReason = skipReason;
+    }
+  }
+}
+
+/** Types whose failures are surfaced as warnings rather than failing the safe_outputs job. */
+const REPORT_ONLY_FAILURE_TYPES = new Set(["assign_to_agent", "upload_artifact", "upload_code_coverage"]);
+
+/**
+ * Determine whether a failed result should be reported without failing the safe_outputs job.
+ * Agent assignment can fail after other safe outputs already succeeded, so those failures
+ * are surfaced through dedicated outputs and summaries instead of failing the entire job.
+ * Artifact uploads are best-effort and non-critical: a failed upload should not fail an
+ * otherwise-successful run.
+ *
+ * @param {{type?: string, success?: boolean, deferred?: boolean, skipped?: boolean, cancelled?: boolean}|null|undefined} result
+ * @returns {boolean}
+ */
+function isReportOnlyFailureResult(result) {
+  return isFailedProcessingResult(result) && !!(result?.type && REPORT_ONLY_FAILURE_TYPES.has(result.type));
+}
+
+/**
+ * Partition processing results into fatal and report-only failures.
+ *
+ * @param {Array<{type?: string, success?: boolean, deferred?: boolean, skipped?: boolean, cancelled?: boolean, error?: string}>} results
+ * @returns {{fatalFailures: Array<any>, reportOnlyFailures: Array<any>}}
+ */
+function partitionFailureResults(results) {
+  const failedResults = results.filter(isFailedProcessingResult);
+  const reportOnlyFailures = failedResults.filter(r => REPORT_ONLY_FAILURE_TYPES.has(r?.type ?? ""));
+  const fatalFailures = failedResults.filter(r => !REPORT_ONLY_FAILURE_TYPES.has(r?.type ?? ""));
+  return { fatalFailures, reportOnlyFailures };
+}
+
+/**
+ * Export item-level safe-output status as GitHub Actions outputs.
+ *
+ * @param {{itemsSucceeded: number, itemsApplied?: number, itemsSkipped?: number, itemsWarnings?: number, itemsCancelled?: number, itemsDeferred?: number, itemsFailed: number, status: string}} status
+ */
+function setSafeOutputsStatusOutputs(status) {
+  core.setOutput("items_succeeded", String(status.itemsSucceeded));
+  core.setOutput("items_applied", String(status.itemsApplied ?? status.itemsSucceeded));
+  core.setOutput("items_skipped", String(status.itemsSkipped ?? 0));
+  core.setOutput("items_warnings", String(status.itemsWarnings ?? 0));
+  core.setOutput("items_cancelled", String(status.itemsCancelled ?? 0));
+  core.setOutput("items_deferred", String(status.itemsDeferred ?? 0));
+  core.setOutput("items_failed", String(status.itemsFailed));
+  core.setOutput("status", status.status);
+}
+
+/**
+ * @param {string} type
+ * @param {number} messageIndex
+ * @param {Record<string, any>} result
+ * @returns {Record<string, any>}
+ */
+function buildSkippedResult(type, messageIndex, result) {
+  const message = result.reason || result.warning || result.error || "Handler returned skipped: true";
+  return {
+    type,
+    messageIndex,
+    success: result.success === true,
+    skipped: true,
+    ...(result.warning ? { warning: result.warning } : {}),
+    ...(result.reason ? { reason: result.reason } : {}),
+    ...(result.reasonCode ? { reasonCode: result.reasonCode } : {}),
+    ...(result.errorCode ? { errorCode: result.errorCode } : {}),
+    error: message,
+    result,
+  };
+}
+
+/**
+ * Compute the processing order (original message indices) so that temporary-ID
+ * producers run before consumers while preserving the original order for
+ * independent messages and dependency cycles.
+ *
+ * @param {Array<Record<string, any>>} messages
+ * @returns {Array<number>} original message indices in processing order
+ */
+function sortMessageIndicesByTemporaryIdDependencies(messages) {
+  const producers = new Map();
+  messages.forEach((message, index) => {
+    const temporaryId = getCreatedTemporaryId(message);
+    if (temporaryId && !producers.has(temporaryId)) {
+      producers.set(temporaryId, index);
+    }
+  });
+
+  /** @type {Array<Array<number>>} */
+  const dependents = messages.map(() => []);
+  const inDegree = messages.map(() => 0);
+  messages.forEach((message, index) => {
+    const dependencies = message.type === "create_issue" ? extractTemporaryIdReferences({ blocked_by: message.blocked_by }) : new Set();
+    for (const temporaryId of dependencies) {
+      const producerIndex = producers.get(temporaryId);
+      if (producerIndex !== undefined && producerIndex !== index) {
+        dependents[producerIndex].push(index);
+        inDegree[index]++;
+      }
+    }
+  });
+
+  /** @type {Array<number>} */
+  const ready = [];
+  /** @param {number} index */
+  const pushReady = index => {
+    // Keep the ready queue ordered by original message index so independent
+    // messages keep their original relative order (stable topological sort).
+    let position = ready.length;
+    while (position > 0 && ready[position - 1] > index) position--;
+    ready.splice(position, 0, index);
+  };
+  inDegree.forEach((degree, index) => {
+    if (degree === 0) pushReady(index);
+  });
+  /** @type {Array<number>} */
+  const sorted = [];
+  while (ready.length > 0) {
+    const index = ready.shift();
+    if (index === undefined) break;
+    sorted.push(index);
+    for (const dependentIndex of dependents[index]) {
+      inDegree[dependentIndex]--;
+      if (inDegree[dependentIndex] === 0) {
+        pushReady(dependentIndex);
+      }
+    }
+  }
+
+  if (sorted.length !== messages.length) {
+    core.warning("Temporary ID dependency cycle detected; preserving original order for cyclic safe outputs");
+    const sortedIndices = new Set(sorted);
+    for (let index = 0; index < messages.length; index++) {
+      if (!sortedIndices.has(index)) sorted.push(index);
+    }
+  }
+  return sorted;
+}
+
+/**
+ * Sort messages so temporary-ID producers run before consumers while preserving
+ * the original order for independent messages and dependency cycles.
+ *
+ * @param {Array<Record<string, any>>} messages
+ * @returns {Array<Record<string, any>>}
+ */
+function sortMessagesByTemporaryIdDependencies(messages) {
+  return sortMessageIndicesByTemporaryIdDependencies(messages).map(index => messages[index]);
+}
+
 /**
  * Process all messages from agent output in the order they appear
  * Dispatches each message to the appropriate handler while maintaining shared state (temporary ID map)
@@ -328,7 +834,9 @@ function formatManifestLogMessage(item) {
  * @returns {Promise<{success: boolean, results: Array<any>, temporaryIdMap: Object, artifactUrlMap: Map<string, string>, outputsWithUnresolvedIds: Array<any>, missings: Object, codePushFailures: Array<{type: string, error: string}>}>}
  */
 async function processMessages(messageHandlers, messages, onItemCreated = null) {
+  const processingOrder = sortMessageIndicesByTemporaryIdDependencies(messages);
   const results = [];
+  const detectionConclusion = process.env.GH_AW_DETECTION_CONCLUSION || "";
 
   // Collect missing_tool, missing_data, noop, and report_incomplete messages first
   const missings = collectMissingMessages(messages);
@@ -360,10 +868,10 @@ async function processMessages(messageHandlers, messages, onItemCreated = null) 
   /** @type {Array<{type: string, error: string}>} */
   const codePushFailures = [];
 
-  // Track when a code-push operation falls back to creating a review issue instead.
+  // Track when a code-push operation falls back to creating an issue or pull request instead.
   // When set, subsequent add_comment messages will receive a correction note prepended
-  // to their body so the posted comment accurately reflects the actual outcome.
-  /** @type {{type: string, issueNumber: number, issueUrl: string}|null} */
+  // to their body so the posted comment accurately reflects the actual fallback target.
+  /** @type {{type: string, fallbackTargetType: "issue" | "pull_request", number: number, url: string}|null} */
   let codePushFallbackInfo = null;
 
   // Load custom safe output job types (from GH_AW_SAFE_OUTPUT_JOBS env var)
@@ -375,8 +883,9 @@ async function processMessages(messageHandlers, messages, onItemCreated = null) 
 
   core.info(`Processing ${messages.length} message(s) in order of appearance...`);
 
-  // Process messages in order of appearance
-  for (let i = 0; i < messages.length; i++) {
+  // Process messages in dependency order while reporting original message indices
+  for (let position = 0; position < processingOrder.length; position++) {
+    const i = processingOrder[position];
     const message = messages[i];
     const messageType = message.type;
 
@@ -385,20 +894,32 @@ async function processMessages(messageHandlers, messages, onItemCreated = null) 
       continue;
     }
 
-    // Fail-fast: if a previous code-push operation failed, cancel non-code-push messages.
-    // Exception: add_comment messages are allowed through so the status comment still reaches
-    // the user — they will be annotated with a failure note (see effectiveMessage logic below).
-    if (codePushFailures.length > 0 && !CODE_PUSH_TYPES.has(messageType) && messageType !== "add_comment") {
-      const cancelReason = `Cancelled: code push operation failed (${codePushFailures[0].type}: ${codePushFailures[0].error})`;
-      core.info(`⏭ Message ${i + 1} (${messageType}) cancelled — ${cancelReason}`);
-      results.push({
-        type: messageType,
-        messageIndex: i,
-        success: false,
-        cancelled: true,
-        reason: cancelReason,
-      });
-      continue;
+    if (detectionConclusion === "warning") {
+      const threatPolicy = getThreatWarningPolicy(messageType);
+      if (threatPolicy.policy === "abort") {
+        const errorCode = "threat_detected_abort_policy";
+        const error = `Threat-detection warn policy aborted "${messageType}" (Requirement ${WTD3_REQUIREMENT_ID}): non-reviewable outputs must not be applied when detection conclusion is warning.`;
+        core.warning(`🚫 ${error}`);
+        results.push({
+          type: messageType,
+          messageIndex: i,
+          success: false,
+          cancelled: true,
+          threatDetected: true,
+          errorCode,
+          error,
+        });
+        continue;
+      }
+      if (threatPolicy.policy === "convertible") {
+        // Conversion execution is implemented in the handler for the convertible type.
+        // Keep THREAT_WARNING_CONVERTIBLE_TYPES and handler conversion logic in sync.
+        // Current mapping: push_to_pull_request_branch -> create_pull_request
+        // (implemented in push_to_pull_request_branch.cjs warning-mode review flow).
+        core.info(`Threat-detection warn policy conversion required for "${messageType}" -> "${threatPolicy.mappedType}" (${WTD2_REQUIREMENT_ID})`);
+      } else if (threatPolicy.policy === "none") {
+        core.warning(`Threat-detection warn policy has no explicit classification for "${messageType}"; allowing handler execution by default`);
+      }
     }
 
     const messageHandler = messageHandlers.get(messageType);
@@ -413,6 +934,7 @@ async function processMessages(messageHandlers, messages, onItemCreated = null) 
           messageIndex: i,
           success: false,
           skipped: true,
+          delegated: true,
           reason: "Handled by standalone step",
         });
         continue;
@@ -429,7 +951,7 @@ async function processMessages(messageHandlers, messages, onItemCreated = null) 
           // This mirrors the precedence order used by individual safe output handlers.
           const rawNumber = message.item_number ?? message.issue_number ?? message.pull_request_number;
           const itemNumber = rawNumber != null ? parseInt(String(rawNumber), 10) : undefined;
-          const validNumber = itemNumber != null && !isNaN(itemNumber) ? itemNumber : undefined;
+          const validNumber = itemNumber != null && !Number.isNaN(itemNumber) ? itemNumber : undefined;
 
           const messageResult = {
             ...(validNumber != null ? { number: validNumber } : {}),
@@ -447,20 +969,23 @@ async function processMessages(messageHandlers, messages, onItemCreated = null) 
           messageIndex: i,
           success: false,
           skipped: true,
+          delegated: true,
           reason: "Handled by custom safe output job",
         });
         continue;
       }
 
       // Unknown message type - warn the user
+      const loadError = handlerLoadErrorsByHandlerMap.get(messageHandlers)?.get(messageType);
+      const loadErrorSuffix = loadError ? ` The handler was configured but failed to load: ${loadError}` : "";
       core.warning(
-        `⚠️ No handler loaded for message type '${messageType}' (message ${i + 1}/${messages.length}). The message will be skipped. This may happen if the safe output type is not configured in the workflow's safe-outputs section.`
+        `⚠️ No handler loaded for message type '${messageType}' (message ${i + 1}/${messages.length}). The message will be skipped. This may happen if the safe output type is not configured in the workflow's safe-outputs section.${loadErrorSuffix}`
       );
       results.push({
         type: messageType,
         messageIndex: i,
         success: false,
-        error: `No handler loaded for type '${messageType}'`,
+        error: loadError ? `No handler loaded for type '${messageType}': ${loadError}` : `No handler loaded for type '${messageType}'`,
       });
       continue;
     }
@@ -481,9 +1006,12 @@ async function processMessages(messageHandlers, messages, onItemCreated = null) 
         // If a previous code-push operation fell back to a review issue, prepend a correction note
         // so the posted comment accurately reflects the outcome.
         if (codePushFallbackInfo) {
-          const fallbackNote = `\n\n---\n> [!NOTE]\n> The pull request was not created — a fallback review issue was created instead due to protected file changes: [#${codePushFallbackInfo.issueNumber}](${codePushFallbackInfo.issueUrl})\n\n`;
+          const fallbackNote =
+            codePushFallbackInfo.fallbackTargetType === "pull_request"
+              ? `\n\n---\n> [!NOTE]\n> Direct push to the original pull request branch was not possible (diverged/non-fast-forward). A fallback pull request was created instead: [#${codePushFallbackInfo.number}](${codePushFallbackInfo.url})\n\n`
+              : `\n\n---\n> [!NOTE]\n> The pull request was not created — a fallback review issue was created instead due to protected file changes: [#${codePushFallbackInfo.number}](${codePushFallbackInfo.url})\n\n`;
           effectiveMessage = { ...effectiveMessage, body: fallbackNote + (effectiveMessage.body || "") };
-          core.info(`Prepending fallback correction note to add_comment body (fallback issue: #${codePushFallbackInfo.issueNumber})`);
+          core.info(`Prepending fallback correction note to add_comment body (fallback ${codePushFallbackInfo.fallbackTargetType}: #${codePushFallbackInfo.number})`);
         }
         // If a previous code-push operation failed outright (e.g. patch application error),
         // prepend a failure warning so the status comment accurately reflects that the
@@ -510,18 +1038,14 @@ async function processMessages(messageHandlers, messages, onItemCreated = null) 
       // Call the message handler with the individual message and resolved temp IDs
       const result = await messageHandler(effectiveMessage, resolvedTemporaryIds, temporaryIdMap);
 
-      // Check if the handler explicitly returned a skipped result (e.g. if_no_changes: warn/ignore).
-      // Skipped results should NOT trigger fail-fast cancellation of subsequent messages.
-      if (result && result.success === false && result.skipped === true && !result.deferred) {
-        const msg = result.error || "Handler returned success: false with skipped: true";
+      // Check if the handler explicitly returned a skipped result (e.g. policy filters,
+      // no-op warnings, or if_no_changes: warn/ignore). Skipped results should NOT
+      // trigger fail-fast cancellation of subsequent messages, and any summary-safe
+      // diagnostics supplied by the handler must be preserved.
+      if (result && result.skipped === true && !result.deferred) {
+        const msg = result.reason || result.warning || result.error || "Handler returned skipped: true";
         core.info(`⏭ Message ${i + 1} (${messageType}) skipped — ${msg}`);
-        results.push({
-          type: messageType,
-          messageIndex: i,
-          success: false,
-          skipped: true,
-          error: msg,
-        });
+        results.push(buildSkippedResult(messageType, i, result));
         continue;
       }
 
@@ -538,7 +1062,7 @@ async function processMessages(messageHandlers, messages, onItemCreated = null) 
         // Track code-push failures for fail-fast behaviour
         if (CODE_PUSH_TYPES.has(messageType)) {
           codePushFailures.push({ type: messageType, error: errorMsg });
-          core.warning(`⚠️ Code push operation '${messageType}' failed — remaining safe outputs will be cancelled`);
+          core.warning(`⚠️ Code push operation '${messageType}' failed — continuing with remaining safe outputs (add_comment messages will include a failure note)`);
         }
         continue;
       }
@@ -585,11 +1109,26 @@ async function processMessages(messageHandlers, messages, onItemCreated = null) 
         }
       }
 
-      // Track when a code-push operation falls back to a review issue so subsequent
+      // Track when a code-push operation falls back to an issue or pull request so subsequent
       // add_comment messages can include a correction note.
-      if (CODE_PUSH_TYPES.has(messageType) && result && result.fallback_used === true && result.issue_number != null && result.issue_url) {
-        codePushFallbackInfo = { type: messageType, issueNumber: result.issue_number, issueUrl: result.issue_url };
-        core.info(`Code push '${messageType}' fell back to review issue #${result.issue_number} — add_comment messages will be annotated`);
+      if (CODE_PUSH_TYPES.has(messageType) && result && result.fallback_used === true) {
+        if (result.issue_number != null && result.issue_url) {
+          codePushFallbackInfo = {
+            type: messageType,
+            fallbackTargetType: "issue",
+            number: result.issue_number,
+            url: result.issue_url,
+          };
+          core.info(`Code push '${messageType}' fell back to review issue #${result.issue_number} — add_comment messages will be annotated`);
+        } else if (result.pull_request_number != null && result.pull_request_url) {
+          codePushFallbackInfo = {
+            type: messageType,
+            fallbackTargetType: "pull_request",
+            number: result.pull_request_number,
+            url: result.pull_request_url,
+          };
+          core.info(`Code push '${messageType}' fell back to pull request #${result.pull_request_number} — add_comment messages will be annotated`);
+        }
       }
 
       // Check if this output was created with unresolved temporary IDs
@@ -597,7 +1136,7 @@ async function processMessages(messageHandlers, messages, onItemCreated = null) 
 
       // Handle add_comment which returns an array of comments
       if (messageType === "add_comment" && Array.isArray(result)) {
-        const contentToCheck = getContentToCheck(messageType, message);
+        const contentToCheck = getContentToCheck(messageType, message, result);
         if (contentToCheck && hasUnresolvedTemporaryIds(contentToCheck, temporaryIdMap, artifactUrlMap)) {
           // Track each comment that was created with unresolved temp IDs
           for (const comment of result) {
@@ -619,7 +1158,7 @@ async function processMessages(messageHandlers, messages, onItemCreated = null) 
         }
       } else if (result && result.number && result.repo) {
         // Handle create_issue, create_discussion
-        const contentToCheck = getContentToCheck(messageType, message);
+        const contentToCheck = getContentToCheck(messageType, message, result);
         if (contentToCheck && hasUnresolvedTemporaryIds(contentToCheck, temporaryIdMap, artifactUrlMap)) {
           core.info(`Output ${result.repo}#${result.number} was created with unresolved temporary IDs - tracking for update`);
           outputsWithUnresolvedIds.push({
@@ -639,23 +1178,7 @@ async function processMessages(messageHandlers, messages, onItemCreated = null) 
       });
 
       // Log to manifest if this was a create operation
-      if (onItemCreated) {
-        if (Array.isArray(result)) {
-          for (const item of result) {
-            const createdItem = extractCreatedItemFromResult(messageType, item);
-            if (createdItem) {
-              core.info(formatManifestLogMessage(createdItem));
-              onItemCreated(createdItem);
-            }
-          }
-        } else {
-          const createdItem = extractCreatedItemFromResult(messageType, result);
-          if (createdItem) {
-            core.info(formatManifestLogMessage(createdItem));
-            onItemCreated(createdItem);
-          }
-        }
-      }
+      logCreatedItemFromResult(onItemCreated, messageType, result);
 
       core.info(`✓ Message ${i + 1} (${messageType}) completed successfully`);
     } catch (error) {
@@ -669,7 +1192,7 @@ async function processMessages(messageHandlers, messages, onItemCreated = null) 
       // Track code-push failures for fail-fast behaviour
       if (CODE_PUSH_TYPES.has(messageType)) {
         codePushFailures.push({ type: messageType, error: getErrorMessage(error) });
-        core.warning(`⚠️ Code push operation '${messageType}' failed — remaining safe outputs will be cancelled`);
+        core.warning(`⚠️ Code push operation '${messageType}' failed — continuing with remaining safe outputs (add_comment messages will include a failure note)`);
       }
     }
   }
@@ -696,15 +1219,31 @@ async function processMessages(messageHandlers, messages, onItemCreated = null) 
         // Call the handler again with updated temp ID map
         const result = await deferred.handler(deferred.message, resolvedTemporaryIds, temporaryIdMap);
 
+        if (result && result.skipped === true && !result.deferred) {
+          const msg = result.reason || result.warning || result.error || "Handler returned skipped: true";
+          core.info(`⏭ Retry of message ${deferred.messageIndex + 1} (${deferred.type}) skipped — ${msg}`);
+          const resultIndex = results.findIndex(r => r.messageIndex === deferred.messageIndex);
+          if (resultIndex >= 0) {
+            results[resultIndex] = buildSkippedResult(deferred.type, deferred.messageIndex, result);
+          }
+          continue;
+        }
+
         // Check if the handler explicitly returned a failure
         if (result && result.success === false && !result.deferred) {
           const errorMsg = result.error || "Handler returned success: false";
           core.error(`✗ Retry of message ${deferred.messageIndex + 1} (${deferred.type}) failed: ${errorMsg}`);
-          // Update the result to error
+          // Replace the deferred record so terminal retry failures classify as failed.
           const resultIndex = results.findIndex(r => r.messageIndex === deferred.messageIndex);
           if (resultIndex >= 0) {
-            results[resultIndex].success = false;
-            results[resultIndex].error = errorMsg;
+            results[resultIndex] = {
+              type: deferred.type,
+              messageIndex: deferred.messageIndex,
+              success: false,
+              deferred: false,
+              error: errorMsg,
+              result: { ...result, success: false, deferred: false, error: errorMsg },
+            };
           }
           continue;
         }
@@ -736,7 +1275,7 @@ async function processMessages(messageHandlers, messages, onItemCreated = null) 
           // For create_issue, create_discussion - check if body has unresolved IDs
           // This enables synthetic updates to resolve references after all items are created
           if (result && result.number && result.repo) {
-            const contentToCheck = getContentToCheck(deferred.type, deferred.message);
+            const contentToCheck = getContentToCheck(deferred.type, deferred.message, result);
             if (contentToCheck && hasUnresolvedTemporaryIds(contentToCheck, temporaryIdMap, artifactUrlMap)) {
               core.info(`Output ${result.repo}#${result.number} was created with unresolved temporary IDs - tracking for update`);
               outputsWithUnresolvedIds.push({
@@ -757,20 +1296,22 @@ async function processMessages(messageHandlers, messages, onItemCreated = null) 
           }
 
           // Log to manifest after deferred retry success
-          if (onItemCreated) {
-            const createdItem = extractCreatedItemFromResult(deferred.type, result);
-            if (createdItem) {
-              core.info(formatManifestLogMessage(createdItem));
-              onItemCreated(createdItem);
-            }
-          }
+          logCreatedItemFromResult(onItemCreated, deferred.type, result);
         }
       } catch (error) {
-        core.error(`✗ Retry of message ${deferred.messageIndex + 1} (${deferred.type}) failed: ${getErrorMessage(error)}`);
-        // Update the result to error
+        const errorMsg = getErrorMessage(error);
+        core.error(`✗ Retry of message ${deferred.messageIndex + 1} (${deferred.type}) failed: ${errorMsg}`);
+        // Replace the deferred record so terminal retry exceptions classify as failed.
         const resultIndex = results.findIndex(r => r.messageIndex === deferred.messageIndex);
         if (resultIndex >= 0) {
-          results[resultIndex].error = getErrorMessage(error);
+          results[resultIndex] = {
+            type: deferred.type,
+            messageIndex: deferred.messageIndex,
+            success: false,
+            deferred: false,
+            error: errorMsg,
+            result: { success: false, deferred: false, error: errorMsg },
+          };
         }
       }
     }
@@ -795,9 +1336,12 @@ async function processMessages(messageHandlers, messages, onItemCreated = null) 
  * Get the content field to check for unresolved temporary IDs based on message type
  * @param {string} messageType - Type of the message
  * @param {any} message - The message object
+ * @param {any} [result] - Handler result (used for transformed/managed bodies)
+ * For comment_memory, handlers return a managedBody that includes XML wrapper/footer;
+ * this differs from message.body and must be used for temporary ID detection.
  * @returns {string|null} Content to check for temporary IDs
  */
-function getContentToCheck(messageType, message) {
+function getContentToCheck(messageType, message, result) {
   switch (messageType) {
     case "create_issue":
       return message.body || "";
@@ -805,6 +1349,10 @@ function getContentToCheck(messageType, message) {
       return message.body || "";
     case "add_comment":
       return message.body || "";
+    case "comment_memory":
+      return result?.managedBody || message.body || "";
+    case "create_pull_request":
+      return result?.managedBody || message.body || "";
     default:
       return null;
   }
@@ -819,7 +1367,7 @@ function getContentToCheck(messageType, message) {
  * @param {string} updatedBody - Updated body content with resolved temp IDs
  * @returns {Promise<void>}
  */
-async function updateIssueBody(github, context, repo, issueNumber, updatedBody) {
+async function updateIssueBody(github, context, repo, issueNumber, updatedBody, allowedMentionAliases = []) {
   const [owner, repoName] = repo.split("/");
 
   core.info(`Updating issue ${repo}#${issueNumber} body with resolved temporary IDs`);
@@ -828,10 +1376,34 @@ async function updateIssueBody(github, context, repo, issueNumber, updatedBody) 
     owner,
     repo: repoName,
     issue_number: issueNumber,
-    body: sanitizeContent(updatedBody),
+    body: sanitizeContent(updatedBody, { allowedAliases: allowedMentionAliases }),
   });
 
   core.info(`✓ Updated issue ${repo}#${issueNumber}`);
+}
+
+/**
+ * Update the body of a pull request with resolved temporary IDs
+ * @param {any} github - GitHub API client
+ * @param {any} context - GitHub Actions context
+ * @param {string} repo - Repository in "owner/repo" format
+ * @param {number} prNumber - Pull request number to update
+ * @param {string} updatedBody - Updated body content with resolved temp IDs
+ * @returns {Promise<void>}
+ */
+async function updatePullRequestBody(github, context, repo, prNumber, updatedBody, allowedMentionAliases = []) {
+  const [owner, repoName] = repo.split("/");
+
+  core.info(`Updating pull request ${repo}#${prNumber} body with resolved temporary IDs`);
+
+  await github.rest.pulls.update({
+    owner,
+    repo: repoName,
+    pull_number: prNumber,
+    body: sanitizeContent(updatedBody, { allowedAliases: allowedMentionAliases }),
+  });
+
+  core.info(`✓ Updated pull request ${repo}#${prNumber}`);
 }
 
 /**
@@ -843,7 +1415,7 @@ async function updateIssueBody(github, context, repo, issueNumber, updatedBody) 
  * @param {string} updatedBody - Updated body content with resolved temp IDs
  * @returns {Promise<void>}
  */
-async function updateDiscussionBody(github, context, repo, discussionNumber, updatedBody) {
+async function updateDiscussionBody(github, context, repo, discussionNumber, updatedBody, allowedMentionAliases = []) {
   const [owner, repoName] = repo.split("/");
 
   core.info(`Updating discussion ${repo}#${discussionNumber} body with resolved temporary IDs`);
@@ -881,7 +1453,7 @@ async function updateDiscussionBody(github, context, repo, discussionNumber, upd
 
   await github.graphql(mutation, {
     discussionId,
-    body: sanitizeContent(updatedBody),
+    body: sanitizeContent(updatedBody, { allowedAliases: allowedMentionAliases }),
   });
 
   core.info(`✓ Updated discussion ${repo}#${discussionNumber}`);
@@ -897,12 +1469,12 @@ async function updateDiscussionBody(github, context, repo, discussionNumber, upd
  * @param {boolean} isDiscussion - Whether this is a discussion comment
  * @returns {Promise<void>}
  */
-async function updateCommentBody(github, context, repo, commentId, updatedBody, isDiscussion = false) {
+async function updateCommentBody(github, context, repo, commentId, updatedBody, isDiscussion = false, allowedMentionAliases = []) {
   const [owner, repoName] = repo.split("/");
 
   core.info(`Updating comment ${commentId} body with resolved temporary IDs`);
 
-  const sanitizedBody = sanitizeContent(updatedBody);
+  const sanitizedBody = sanitizeContent(updatedBody, { allowedAliases: allowedMentionAliases });
 
   if (isDiscussion) {
     // For discussion comments, we need to use GraphQL
@@ -944,7 +1516,7 @@ async function updateCommentBody(github, context, repo, commentId, updatedBody, 
  * @param {Map<string, string>} [artifactUrlMap] - Optional artifact URL map for resolving artifact references
  * @returns {Promise<number>} Number of successful updates
  */
-async function processSyntheticUpdates(github, context, trackedOutputs, temporaryIdMap, artifactUrlMap) {
+async function processSyntheticUpdates(github, context, trackedOutputs, temporaryIdMap, artifactUrlMap, allowedMentionAliases = []) {
   let updateCount = 0;
 
   core.info(`\n=== Processing Synthetic Updates ===`);
@@ -956,7 +1528,7 @@ async function processSyntheticUpdates(github, context, trackedOutputs, temporar
     // since artifact IDs embedded in the body need to be replaced with their real URLs.
     const resolvedArtifacts = artifactUrlMap && artifactUrlMap.size > 0;
     if (temporaryIdMap.size > tracked.originalTempIdMapSize || resolvedArtifacts) {
-      const contentToCheck = getContentToCheck(tracked.type, tracked.message);
+      const contentToCheck = getContentToCheck(tracked.type, tracked.message, tracked.result);
 
       // Only process if we have content to check
       if (contentToCheck !== null && contentToCheck !== "") {
@@ -977,21 +1549,33 @@ async function processSyntheticUpdates(github, context, trackedOutputs, temporar
             // Update based on the original type
             switch (tracked.type) {
               case "create_issue":
-                await updateIssueBody(github, context, tracked.result.repo, tracked.result.number, updatedContent);
+                await updateIssueBody(github, context, tracked.result.repo, tracked.result.number, updatedContent, allowedMentionAliases);
                 updateCount++;
                 break;
               case "create_discussion":
-                await updateDiscussionBody(github, context, tracked.result.repo, tracked.result.number, updatedContent);
+                await updateDiscussionBody(github, context, tracked.result.repo, tracked.result.number, updatedContent, allowedMentionAliases);
                 updateCount++;
                 break;
               case "add_comment":
                 // Update comment using the tracked comment ID
                 if (tracked.result.commentId) {
-                  await updateCommentBody(github, context, tracked.result.repo, tracked.result.commentId, updatedContent, tracked.result.isDiscussion);
+                  await updateCommentBody(github, context, tracked.result.repo, tracked.result.commentId, updatedContent, tracked.result.isDiscussion, allowedMentionAliases);
                   updateCount++;
                 } else {
                   core.debug(`Skipping synthetic update for comment - comment ID not tracked`);
                 }
+                break;
+              case "comment_memory":
+                if (tracked.result.commentId) {
+                  await updateCommentBody(github, context, tracked.result.repo, tracked.result.commentId, updatedContent, false, allowedMentionAliases);
+                  updateCount++;
+                } else {
+                  core.debug(`Skipping synthetic update for comment_memory - comment ID not tracked`);
+                }
+                break;
+              case "create_pull_request":
+                await updatePullRequestBody(github, context, tracked.result.repo, tracked.result.number, updatedContent, allowedMentionAliases);
+                updateCount++;
                 break;
               default:
                 core.debug(`Unknown output type: ${tracked.type}`);
@@ -1016,6 +1600,24 @@ async function processSyntheticUpdates(github, context, trackedOutputs, temporar
 }
 
 /**
+ * Best-effort write of the structured safe-output failure report.
+ *
+ * The report is uploaded with the safe-outputs-items artifact (which uses
+ * `if: always()`), so a failing "Process Safe Outputs" step leaves behind
+ * machine-readable diagnostics even after the job logs expire. Writing the
+ * report must never mask the original failure, so errors are swallowed.
+ *
+ * @param {{errorCode?: string, message?: string, failures?: Array<{type?: string, errorCode?: string, error?: string}>}} report
+ */
+function recordSafeOutputFailure(report) {
+  try {
+    writeSafeOutputErrorReport({ status: "failure", ...report });
+  } catch (error) {
+    core.warning(`Failed to write safe output error report: ${getErrorMessage(error)}`);
+  }
+}
+
+/**
  * Main entry point for the handler manager
  * This is called by the consolidated safe output step
  *
@@ -1025,14 +1627,14 @@ async function main() {
   // Detect staged mode before try/finally so it's accessible in the finally block.
   // In staged mode (🎭 Staged Mode Preview) no real items are created in GitHub so no manifest should be emitted.
   const isStaged = isStagedMode();
+  /** @type {string | null} */
+  let failedOutputsMessage = null;
+  /** @type {Array<{type?: string, errorCode?: string, error?: string}>} */
+  let failureDetails = [];
+  let statusOutputsSet = false;
 
   try {
     core.info("Safe Output Handler Manager starting...");
-
-    // Reset create_issue handler's global state to ensure clean state for this run
-    // This prevents stale data accumulation if the module is reused
-    const { resetIssuesToAssignCopilot } = require("./create_issue.cjs");
-    resetIssuesToAssignCopilot();
 
     // Load configuration
     const config = loadConfig();
@@ -1040,24 +1642,32 @@ async function main() {
 
     // Load agent output
     const agentOutput = loadAgentOutput();
+    const agentOutputItems = agentOutput.success ? agentOutput.items : [];
     if (!agentOutput.success) {
-      core.info("No agent output available - nothing to process");
-      // Ensure manifest file exists even when there is no agent output (skip in staged mode)
+      core.info("No agent output available from tool calls");
+    } else {
+      core.info(`Found ${agentOutput.items.length} message(s) in agent output`);
+    }
+
+    const fileBackedCommentMemoryMessages = buildCommentMemoryMessagesFromFiles(agentOutputItems, config);
+    const allMessages = [...agentOutputItems, ...fileBackedCommentMemoryMessages];
+    if (allMessages.length === 0) {
+      core.info("No safe-output messages available - nothing to process");
       if (!isStaged) ensureManifestExists();
-      // Set empty outputs for downstream steps
       core.setOutput("temporary_id_map", "{}");
-      core.setOutput("processed_count", 0);
+      core.setOutput("processed_count", "0");
+      setSafeOutputsStatusOutputs({ itemsSucceeded: 0, itemsFailed: 0, status: "success" });
+      statusOutputsSet = true;
       return;
     }
 
-    core.info(`Found ${agentOutput.items.length} message(s) in agent output`);
-
-    // Create the shared PR review buffer instance (no global state)
-    const prReviewBuffer = createReviewBuffer();
+    // Create the PR review buffer registry (one per-PR buffer created on demand)
+    const prReviewBufferRegistry = createPrReviewBufferRegistry();
 
     // Apply footer config with priority:
     // 1. submit_pull_request_review.footer (highest priority — footer controls review body)
     // 2. Default: "always"
+    /** @type {any} */
     let footerConfig = undefined;
     if (config.submit_pull_request_review?.footer !== undefined) {
       footerConfig = config.submit_pull_request_review.footer;
@@ -1065,11 +1675,13 @@ async function main() {
     }
 
     if (footerConfig !== undefined) {
-      prReviewBuffer.setFooterMode(footerConfig);
+      prReviewBufferRegistry.setDefaultFooterMode(footerConfig);
     }
 
+    const allowedMentionAliases = config.mentions != null ? await resolveAllowedMentionsFromPayload(context, github, core, config.mentions) : [];
+
     // Load and initialize handlers based on configuration (factory pattern)
-    const messageHandlers = await loadHandlers(config, prReviewBuffer);
+    const messageHandlers = await loadHandlers(config, prReviewBufferRegistry, allowedMentionAliases);
 
     if (messageHandlers.size === 0) {
       core.info("No handlers loaded - nothing to process");
@@ -1077,7 +1689,9 @@ async function main() {
       if (!isStaged) ensureManifestExists();
       // Set empty outputs for downstream steps
       core.setOutput("temporary_id_map", "{}");
-      core.setOutput("processed_count", 0);
+      core.setOutput("processed_count", "0");
+      setSafeOutputsStatusOutputs({ itemsSucceeded: 0, itemsFailed: 0, status: "success" });
+      statusOutputsSet = true;
       return;
     }
 
@@ -1086,28 +1700,51 @@ async function main() {
     // In staged mode, pass null so no items are logged (nothing is actually created).
     const logCreatedItem = isStaged ? null : createManifestLogger();
 
-    // Process all messages in order of appearance
-    const processingResult = await processMessages(messageHandlers, agentOutput.items, logCreatedItem);
+    // Pre-check: log a warning when the installation token's rate-limit headroom is low.
+    // This surfaces quota pressure before writes start so it is visible in the job log
+    // even if no individual write fails.  The check is best-effort – failures are non-fatal.
+    await checkRateLimitHeadroom(github, "safe_outputs_pre_check");
 
-    // Finalize buffered PR review — submit when comments or metadata exist
-    if (prReviewBuffer.hasBufferedComments() || prReviewBuffer.hasReviewMetadata()) {
-      core.info(`\n=== Finalizing PR Review ===`);
-      const bufferedCount = prReviewBuffer.getBufferedCount();
-      if (bufferedCount > 0) {
-        core.info(`Submitting ${bufferedCount} buffered review comment(s) as a single PR review`);
-      } else {
-        core.info("Submitting PR review (body-only, no inline comments)");
-      }
-      try {
-        const reviewResult = await prReviewBuffer.submitReview();
-        if (reviewResult.success && !reviewResult.skipped) {
-          core.info(`✓ PR review submitted successfully: ${reviewResult.review_url}`);
-        } else if (!reviewResult.success) {
-          core.warning(`✗ Failed to submit PR review: ${reviewResult.error}`);
+    // Process all messages in order of appearance
+    const processingResult = await processMessages(messageHandlers, allMessages, logCreatedItem);
+
+    // Finalize buffered PR reviews — one review submission per distinct PR
+    const registryEntries = prReviewBufferRegistry.getAllEntries();
+    for (const { repo: reviewRepo, prNumber: reviewPrNum, buffer: reviewBuffer } of registryEntries) {
+      if (reviewBuffer.hasBufferedComments() || reviewBuffer.hasReviewMetadata()) {
+        core.info(`\n=== Finalizing PR Review for ${reviewRepo}#${reviewPrNum} ===`);
+        const bufferedCount = reviewBuffer.getBufferedCount();
+        if (bufferedCount > 0) {
+          core.info(`Submitting ${bufferedCount} buffered review comment(s) for ${reviewRepo}#${reviewPrNum}`);
+        } else {
+          core.info(`Submitting PR review for ${reviewRepo}#${reviewPrNum} (body-only, no inline comments)`);
         }
-      } catch (reviewError) {
-        const errorMessage = reviewError instanceof Error ? reviewError.message : String(reviewError);
-        core.warning(`✗ Exception while submitting PR review: ${errorMessage}`);
+        /** @type {any} */
+        let reviewFailureError = null;
+        try {
+          const reviewResult = await reviewBuffer.submitReview();
+          if (reviewResult.success && !reviewResult.skipped) {
+            logCreatedItemFromResult(logCreatedItem, "submit_pull_request_review", reviewResult);
+            core.info(`✓ PR review submitted for ${reviewRepo}#${reviewPrNum}: ${reviewResult.review_url}`);
+          } else if (reviewResult.success && reviewResult.skipped) {
+            const skipReason = reviewResult.reason || `PR review for ${reviewRepo}#${reviewPrNum} skipped`;
+            core.warning(`⚠ ${skipReason}`);
+            if (reviewResult.pr_locked) {
+              core.setOutput("pr_locked", "true");
+            }
+            skipReviewResultsForPR(processingResult.results, reviewRepo, reviewPrNum, skipReason);
+          } else if (!reviewResult.success) {
+            reviewFailureError = reviewResult.error || `PR review finalization failed for ${reviewRepo}#${reviewPrNum}`;
+            core.error(`✗ Failed to submit PR review for ${reviewRepo}#${reviewPrNum}: ${reviewFailureError}`);
+          }
+        } catch (reviewError) {
+          reviewFailureError = getErrorMessage(reviewError);
+          core.error(`✗ Exception while submitting PR review for ${reviewRepo}#${reviewPrNum}: ${reviewFailureError}`);
+        }
+
+        if (reviewFailureError !== null) {
+          rollbackReviewResultsForPR(processingResult.results, reviewRepo, reviewPrNum, reviewFailureError);
+        }
       }
     }
 
@@ -1125,26 +1762,33 @@ async function main() {
       // Convert temp ID map back to Map
       const temporaryIdMap = new Map(Object.entries(processingResult.temporaryIdMap));
 
-      syntheticUpdateCount = await processSyntheticUpdates(github, context, processingResult.outputsWithUnresolvedIds, temporaryIdMap, processingResult.artifactUrlMap);
+      syntheticUpdateCount = await processSyntheticUpdates(github, context, processingResult.outputsWithUnresolvedIds, temporaryIdMap, processingResult.artifactUrlMap, allowedMentionAliases);
     }
 
     // Write step summaries for all processed safe-outputs
-    await writeSafeOutputSummaries(processingResult.results, agentOutput.items);
+    await writeSafeOutputSummaries(processingResult.results, allMessages);
 
     // Log summary
-    const successCount = processingResult.results.filter(r => r.success).length;
-    const failureCount = processingResult.results.filter(r => !r.success && !r.deferred && !r.skipped && !r.cancelled).length;
+    const safeOutputsStatus = computeSafeOutputsStatus(processingResult.results);
+    const successCount = safeOutputsStatus.itemsSucceeded;
+    const { fatalFailures, reportOnlyFailures } = partitionFailureResults(processingResult.results);
+    const failureCount = fatalFailures.length;
+    const reportOnlyFailureCount = reportOnlyFailures.length;
     const cancelledCount = processingResult.results.filter(r => r.cancelled).length;
     const deferredCount = processingResult.results.filter(r => r.deferred).length;
-    const skippedStandaloneResults = processingResult.results.filter(r => r.skipped && r.reason === "Handled by standalone step");
-    const skippedCustomJobResults = processingResult.results.filter(r => r.skipped && r.reason === "Handled by custom safe output job");
+    const skippedStandaloneResults = processingResult.results.filter(r => r.delegated && r.reason === "Handled by standalone step");
+    const skippedCustomJobResults = processingResult.results.filter(r => r.delegated && r.reason === "Handled by custom safe output job");
     const skippedNoHandlerResults = processingResult.results.filter(r => !r.success && !r.skipped && r.error?.includes("No handler loaded"));
-    const skippedHandlerResults = processingResult.results.filter(r => r.skipped && !r.reason && !r.deferred && !r.cancelled);
+    const skippedHandlerResults = processingResult.results.filter(r => classifySafeOutputResult(r) === "skipped");
 
     core.info(`\n=== Processing Summary ===`);
     core.info(`Total messages: ${processingResult.results.length}`);
+    core.info(`Status: ${safeOutputsStatus.status}`);
     core.info(`Successful: ${successCount}`);
-    core.info(`Failed: ${failureCount}`);
+    core.info(`Failed: ${safeOutputsStatus.itemsFailed}`);
+    if (reportOnlyFailureCount > 0) {
+      core.info(`Reported assignment failures: ${reportOnlyFailureCount}`);
+    }
     if (cancelledCount > 0) {
       core.info(`Cancelled (code push failed): ${cancelledCount}`);
     }
@@ -1176,11 +1820,18 @@ async function main() {
 
     if (failureCount > 0) {
       core.warning(`${failureCount} message(s) failed to process`);
-      const failedItems = processingResult.results
-        .filter(r => !r.success && !r.deferred && !r.skipped && !r.cancelled)
-        .map(r => `  - ${r.type}: ${r.error || "Unknown error"}`)
-        .join("\n");
-      core.setFailed(`${failureCount} safe output(s) failed:\n${failedItems}`);
+      const failedItemLines = fatalFailures.map(r => `  - ${r.type}: ${r.error || "Unknown error"}`);
+      const failedItems = failedItemLines.join("\n");
+      failedOutputsMessage = `${failureCount} safe output(s) failed:\n${failedItems}`;
+      failureDetails = fatalFailures.map(r => ({
+        type: r.type,
+        ...(r.errorCode ? { errorCode: r.errorCode } : {}),
+        error: r.error || "Unknown error",
+      }));
+    }
+    if (reportOnlyFailureCount > 0) {
+      const reportOnlyTypes = [...new Set(reportOnlyFailures.map(r => r.type || "unknown"))];
+      core.warning(`${reportOnlyFailureCount} non-fatal safe output(s) failed but were reported without failing safe_outputs: ${reportOnlyTypes.join(", ")}`);
     }
     if (cancelledCount > 0) {
       core.warning(`${cancelledCount} message(s) were cancelled because a code push operation failed`);
@@ -1203,23 +1854,16 @@ async function main() {
     }
 
     // Export processed count for consistency with project handler
-    core.setOutput("processed_count", successCount);
-
-    // Export issues that need copilot assignment (if any)
-    const issuesToAssignCopilot = getIssuesToAssignCopilot();
-    if (issuesToAssignCopilot.length > 0) {
-      const issuesToAssignStr = issuesToAssignCopilot.join(",");
-      core.setOutput("issues_to_assign_copilot", issuesToAssignStr);
-      core.info(`Exported ${issuesToAssignCopilot.length} issue(s) for copilot assignment: ${issuesToAssignStr}`);
-    } else {
-      core.setOutput("issues_to_assign_copilot", "");
-    }
+    core.setOutput("processed_count", String(successCount));
+    setSafeOutputsStatusOutputs(safeOutputsStatus);
+    statusOutputsSet = true;
 
     // Export assign_to_agent outputs when the handler was loaded
     if (messageHandlers.has("assign_to_agent")) {
-      const assignToAgentAssigned = getAssignToAgentAssigned();
-      const assignToAgentErrors = getAssignToAgentErrors();
-      const assignToAgentErrorCount = getAssignToAgentErrorCount();
+      const assignToAgentHandler = messageHandlers.get("assign_to_agent");
+      const assignToAgentAssigned = getAssignToAgentAssigned(assignToAgentHandler);
+      const assignToAgentErrors = getAssignToAgentErrors(assignToAgentHandler);
+      const assignToAgentErrorCount = getAssignToAgentErrorCount(assignToAgentHandler);
       core.setOutput("assign_to_agent_assigned", assignToAgentAssigned);
       core.setOutput("assign_to_agent_assignment_errors", assignToAgentErrors);
       core.setOutput("assign_to_agent_assignment_error_count", assignToAgentErrorCount.toString());
@@ -1227,32 +1871,36 @@ async function main() {
         core.warning(`${assignToAgentErrorCount} agent assignment(s) failed`);
       }
       core.info(`Exported assign_to_agent outputs (${assignToAgentErrorCount} error(s))`);
-      await writeAssignToAgentSummary();
+      await writeAssignToAgentSummary(assignToAgentHandler);
     }
 
     // Export create_agent_session outputs when the handler was loaded
     if (messageHandlers.has("create_agent_session")) {
-      const sessionNumber = getCreateAgentSessionNumber();
-      const sessionUrl = getCreateAgentSessionUrl();
+      /** @type {any} */
+      const createAgentSessionHandler = messageHandlers.get("create_agent_session");
+      const sessionNumber = createAgentSessionHandler.getSessionNumber();
+      const sessionUrl = createAgentSessionHandler.getSessionUrl();
       core.setOutput("session_number", sessionNumber);
       core.setOutput("session_url", sessionUrl);
       core.info(`Exported create_agent_session outputs (session_number=${sessionNumber})`);
-      await writeCreateAgentSessionSummary();
+      await createAgentSessionHandler.writeSummary();
     }
 
     // Export create_discussion errors for conclusion job
+    // Exclude cancelled results (cancelled == the discussion was skipped because a code-push
+    // operation failed earlier in the same run; that failure is already reported separately).
     const createDiscussionErrors = processingResult.results
-      .filter(r => r.type === "create_discussion" && !r.success && !r.deferred && !r.skipped)
+      .filter(r => r.type === "create_discussion" && !r.success && !r.deferred && !r.skipped && !r.cancelled)
       .map((r, index) => {
-        const message = agentOutput.items[r.messageIndex];
+        const message = allMessages[r.messageIndex];
         const title = message?.title || "Discussion";
-        const repo = message?.repo || "unknown";
-        const errorMsg = r.error || "Unknown error";
+        const repo = message?.repo || process.env.GITHUB_REPOSITORY || "unknown";
+        const errorMsg = r.error || r.reason || "Unknown error";
         return `discussion:${index}:${repo}:${title}:${errorMsg}`;
       })
       .join("\n");
 
-    const createDiscussionErrorCount = processingResult.results.filter(r => r.type === "create_discussion" && !r.success && !r.deferred && !r.skipped).length;
+    const createDiscussionErrorCount = processingResult.results.filter(r => r.type === "create_discussion" && !r.success && !r.deferred && !r.skipped && !r.cancelled).length;
 
     core.setOutput("create_discussion_errors", createDiscussionErrors);
     core.setOutput("create_discussion_error_count", createDiscussionErrorCount.toString());
@@ -1282,9 +1930,24 @@ async function main() {
     // so this is a safety net for cases where we never reached the logger creation.
     if (!isStaged) ensureManifestExists();
 
+    if (failedOutputsMessage !== null) {
+      recordSafeOutputFailure({ errorCode: SAFE_OUTPUT_E099, message: failedOutputsMessage, failures: failureDetails });
+      core.setFailed(failedOutputsMessage);
+      return;
+    }
     core.info("Safe Output Handler Manager completed");
   } catch (error) {
-    core.setFailed(`${ERR_VALIDATION}: Handler manager failed: ${getErrorMessage(error)}`);
+    const handlerError = `${ERR_VALIDATION}: Handler manager failed: ${getErrorMessage(error)}`;
+    if (!statusOutputsSet) {
+      setSafeOutputsStatusOutputs({ itemsSucceeded: 0, itemsFailed: 0, status: "failure" });
+    }
+    if (failedOutputsMessage !== null) {
+      recordSafeOutputFailure({ errorCode: ERR_VALIDATION, message: `${failedOutputsMessage}\n${handlerError}`, failures: failureDetails });
+      core.setFailed(`${failedOutputsMessage}\n${handlerError}`);
+      return;
+    }
+    recordSafeOutputFailure({ errorCode: ERR_VALIDATION, message: handlerError, failures: failureDetails });
+    core.setFailed(handlerError);
   } finally {
     // Guarantee the manifest file exists for artifact upload even when the handler fails.
     // This is a no-op if the file was already created by createManifestLogger().
@@ -1298,4 +1961,22 @@ async function main() {
   }
 }
 
-module.exports = { main, loadConfig, loadHandlers, processMessages };
+module.exports = {
+  main,
+  loadConfig,
+  loadHandlers,
+  processMessages,
+  sortMessagesByTemporaryIdDependencies,
+  sortMessageIndicesByTemporaryIdDependencies,
+  buildCommentMemoryMessagesFromFiles,
+  rollbackReviewResults,
+  rollbackReviewResultsForPR,
+  skipReviewResults,
+  skipReviewResultsForPR,
+  logCreatedItemFromResult,
+  isFailedProcessingResult,
+  isReportOnlyFailureResult,
+  partitionFailureResults,
+  computeSafeOutputsStatus,
+  setSafeOutputsStatusOutputs,
+};

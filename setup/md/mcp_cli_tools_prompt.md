@@ -1,53 +1,10 @@
 <mcp-clis>
-## MCP Servers Mounted as Shell CLI Commands
-
-The following servers are available as CLI commands on `PATH`:
+The following servers are available as CLI executables on `PATH`. Invoke them from bash when you need CLI transport. Unless a server is explicitly listed in another prompt section as an MCP tool (for example `<safe-output-tools>`), do not call these via an MCP tool interface.
 
 __GH_AW_MCP_CLI_SERVERS_LIST__
 
-> **IMPORTANT**: For `safeoutputs` and `mcpscripts`, **always use the CLI commands** listed above instead of the equivalent MCP tools. The CLI wrappers are the preferred interface — do **not** call their MCP tools directly even though they may appear in your tool list.
->
-> For all other servers listed here, they are **only** available as CLI commands and are **not** available as MCP tools.
+For `mcpscripts`, always use the CLI commands above.
 
-### How to Use
-
-Each server is a standalone executable on your `PATH`. Invoke it from bash like any other shell command:
-
-```bash
-# Discover what tools a server provides
-<server-name> --help
-
-# Get detailed help for a specific tool (description + parameters)
-<server-name> <tool-name> --help
-
-# Call a tool — pass arguments as --name value pairs
-<server-name> <tool-name> --param1 value1 --param2 value2
-```
-
-**Example** — using the `playwright` CLI:
-```bash
-playwright --help                                  # list all browser tools
-playwright browser_navigate --url https://example.com
-playwright browser_snapshot                        # capture page accessibility tree
-```
-
-**Example** — using the `safeoutputs` CLI (safe outputs):
-```bash
-safeoutputs --help                                 # list all safe-output tools
-safeoutputs add_comment --body "Analysis complete"
-safeoutputs upload_artifact --path "report.json"
-```
-
-**Example** — using the `mcpscripts` CLI (mcp-scripts):
-```bash
-mcpscripts --help                                  # list all script tools
-mcpscripts mcpscripts-gh --args "pr list --repo owner/repo --limit 5"
-```
-
-### Notes
-
-- All parameters are passed as `--name value` pairs; boolean flags can be set with `--flag` (no value) to mean `true`
-- Output is printed to stdout; errors are printed to stderr with a non-zero exit code
-- Run the CLI commands inside a `bash` tool call — they are shell executables, not MCP tools
-- These CLI commands are read-only and cannot be modified by the agent
+The generated command syntax above is schema-derived from each enabled tool's final `inputSchema` and is the source of truth for required/optional parameters.
+Use `<server> --help` and `<server> <tool> --help` for the same schema-derived signatures and examples before calling any command.
 </mcp-clis>

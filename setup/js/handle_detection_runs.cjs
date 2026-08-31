@@ -3,12 +3,10 @@
 
 const fs = require("fs");
 const { getErrorMessage } = require("./error_helpers.cjs");
-const { ERR_API } = require("./error_codes.cjs");
+const { ERR_API, ERR_SYSTEM } = require("./error_codes.cjs");
 const { sanitizeContent } = require("./sanitize_content.cjs");
 const { generateFooterWithExpiration } = require("./ephemerals.cjs");
-const { renderTemplateFromFile } = require("./messages_core.cjs");
-const { getEffectiveTokensSuffix } = require("./effective_tokens.cjs");
-
+const { renderTemplateFromFile, getPromptPath } = require("./messages_core.cjs");
 /**
  * Search for or create the parent issue for all agentic workflow detection runs.
  * @returns {Promise<{number: number, node_id: string}>} Parent issue number and node ID
@@ -39,15 +37,20 @@ async function ensureDetectionRunsIssue() {
       };
     }
   } catch (error) {
-    throw new Error(`${ERR_API}: Failed to search for existing detection runs issue: ${getErrorMessage(error)}`);
+    throw new Error(`${ERR_API}: Failed to search for existing detection runs issue: ${getErrorMessage(error)}`, { cause: error });
   }
 
   // Create detection runs issue if it doesn't exist
   core.info(`No detection runs issue found, creating one`);
 
   // Load template from file
-  const templatePath = `${process.env.RUNNER_TEMP}/gh-aw/prompts/detection_runs_issue.md`;
-  const parentBodyContent = fs.readFileSync(templatePath, "utf8");
+  const templatePath = getPromptPath("detection_runs_issue.md");
+  let parentBodyContent;
+  try {
+    parentBodyContent = fs.readFileSync(templatePath, "utf8");
+  } catch (err) {
+    throw new Error(`${ERR_SYSTEM}: Failed to read file ${templatePath}: ${getErrorMessage(err)}`, { cause: err });
+  }
 
   const parentBody = generateFooterWithExpiration({
     footerText: parentBodyContent,
@@ -107,17 +110,12 @@ async function main() {
     }
 
     // Load and render comment template from file
-    const commentTemplatePath = `${process.env.RUNNER_TEMP}/gh-aw/prompts/detection_runs_comment.md`;
-
-    // Compute effective tokens suffix from environment variable (set by parse_token_usage.cjs / parse_mcp_gateway_log.cjs)
-    const effectiveTokensSuffix = getEffectiveTokensSuffix();
-
+    const commentTemplatePath = getPromptPath("detection_runs_comment.md");
     const commentBody = renderTemplateFromFile(commentTemplatePath, {
       workflow_name: workflowName,
       conclusion: detectionConclusion,
       reason: detectionReason || "unknown",
       run_url: runUrl,
-      effective_tokens_suffix: effectiveTokensSuffix,
     });
 
     // Sanitize the full comment body

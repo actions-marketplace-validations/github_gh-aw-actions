@@ -1,6 +1,9 @@
 // @ts-check
 /// <reference types="@actions/github-script" />
 
+const { getDetectionReasonText, getThreatDetectedMarker, isToolingFailureReason } = require("./threat_detection_warning.cjs");
+const { getPromptPath, renderTemplateFromFile } = require("./messages_core.cjs");
+
 /**
  * Generates a standalone workflow-id XML comment marker for searchability.
  * This marker enables finding all items (issues, discussions, PRs, comments)
@@ -103,7 +106,39 @@ function generateXMLMarker(workflowName, runUrl) {
 }
 
 /**
- * Generate footer for expired entity closing comments
+ * Get the detection alert for expired entity closing comments.
+ * Reads GH_AW_DETECTION_CONCLUSION and GH_AW_DETECTION_REASON from environment variables.
+ * Returns alert markdown when conclusion is "warning", or empty string otherwise.
+ *
+ * When the reason indicates a tooling failure (agent_failure or parse_error) a [!WARNING]
+ * admonition is used so reviewers can distinguish "detection engine crashed" from "detection
+ * engine found something". Actual threat findings (threat_detected) keep [!CAUTION].
+ *
+ * Note: Warning reason text and threat marker formatting are centralized in
+ * threat_detection_warning.cjs to keep warning-mode messaging consistent.
+ *
+ * @param {string} workflowName - Name of the workflow
+ * @param {string} runUrl - URL of the workflow run
+ * @returns {string} Alert markdown or empty string
+ */
+function getExpiredEntityCautionAlert(workflowName, runUrl) {
+  const detectionConclusion = process.env.GH_AW_DETECTION_CONCLUSION;
+  if (detectionConclusion !== "warning") {
+    return "";
+  }
+  const detectionReason = process.env.GH_AW_DETECTION_REASON || "";
+  const reasonText = getDetectionReasonText(detectionReason);
+  const context = { threat_detected_marker: getThreatDetectedMarker(detectionReason), reason_text: reasonText, run_url: runUrl };
+  if (isToolingFailureReason(detectionReason)) {
+    return renderTemplateFromFile(getPromptPath("threat_detection_engine_error.md"), context).trimEnd();
+  }
+  return renderTemplateFromFile(getPromptPath("threat_detection_caution.md"), context).trimEnd();
+}
+
+/**
+ * Generate footer for expired entity closing comments.
+ * Note: The detection caution alert is NOT included here; callers are responsible for
+ * prepending it to the top of the full closing message using getExpiredEntityCautionAlert.
  * @param {string} workflowName - Name of the workflow
  * @param {string} runUrl - URL of the workflow run
  * @param {string} workflowId - Workflow identifier
@@ -111,19 +146,6 @@ function generateXMLMarker(workflowName, runUrl) {
  */
 function generateExpiredEntityFooter(workflowName, runUrl, workflowId) {
   let footer = "";
-
-  // Add detection caution alert if detection job found a potential issue
-  const detectionConclusion = process.env.GH_AW_DETECTION_CONCLUSION;
-  if (detectionConclusion === "warning") {
-    const detectionReason = process.env.GH_AW_DETECTION_REASON || "";
-    const reasonDescriptions = {
-      threat_detected: "Potential security threats were detected in the agent output.",
-      agent_failure: "The threat detection engine failed to produce results.",
-      parse_error: "The threat detection results could not be parsed.",
-    };
-    const reasonText = reasonDescriptions[detectionReason] || "The threat detection analysis could not be completed.";
-    footer += `\n\n> [!CAUTION]\n> **Security scanning requires review** for [${workflowName}](${runUrl})\n>\n> <details>\n> <summary>Details</summary>\n>\n> ${reasonText} The workflow output should be reviewed before merging.\n>\n> Review the [workflow run logs](${runUrl}) for details.\n> </details>`;
-  }
 
   footer += `\n\n> Closed by [${workflowName}](${runUrl})`;
 
@@ -193,13 +215,92 @@ function getCloseKeyMarkerContent(closeKey) {
   return `gh-aw-close-key: ${closeKey}`;
 }
 
+/**
+ * Validate that an extracted workflow ID has a safe, expected format.
+ * Workflow IDs are file basenames (without .md) and must not contain
+ * path traversal sequences or other shell-unsafe characters.
+ *
+ * @param {string} id - Candidate workflow ID
+ * @returns {boolean} True if the ID is safe to use
+ */
+function isValidWorkflowId(id) {
+  // Allow alphanumeric characters, hyphens, underscores, and dots.
+  // Reject anything else, as well as path traversal sequences like "..".
+  return id.length > 0 && id.length <= 100 && /^[\w.-]+$/.test(id) && !id.includes("..");
+}
+
+/**
+ * Extract the workflow_id from an issue body using XML comment markers.
+ *
+ * Looks for (in priority order):
+ * 1. Standalone marker: <!-- gh-aw-workflow-id: my-workflow -->
+ * 2. Combined marker: <!-- gh-aw-agentic-workflow: ..., workflow_id: my-workflow, ... -->
+ * 3. Workflow-call-id marker: <!-- gh-aw-workflow-call-id: owner/repo/my-workflow -->
+ *    (extracts the last path segment to get the workflow ID)
+ *
+ * The combined and call-id markers are only searched within actual HTML comment blocks
+ * to prevent unintended matches in user-provided content.
+ *
+ * Any `.yml`, `.yaml`, or `.lock.yml` extension in the extracted ID is stripped so the
+ * result is always a bare workflow identifier (filename without extension).
+ *
+ * @param {string|null|undefined} body - Issue body
+ * @returns {string|null} Workflow ID or null if not found or invalid
+ */
+function extractWorkflowId(body) {
+  if (!body) return null;
+
+  // Try standalone marker: <!-- gh-aw-workflow-id: my-workflow -->
+  const standaloneMatch = body.match(/<!--\s*gh-aw-workflow-id:\s*([\w.-]+)\s*-->/);
+  if (standaloneMatch) {
+    const id = normalizeWorkflowId(standaloneMatch[1].trim());
+    return isValidWorkflowId(id) ? id : null;
+  }
+
+  // Try combined marker, but only within HTML comment blocks that contain
+  // gh-aw-agentic-workflow: to avoid matching user content.
+  const commentMatch = body.match(/<!--\s*gh-aw-agentic-workflow:[^>]*?workflow_id:\s*([\w.-]+)[\s,>]/s);
+  if (commentMatch) {
+    const id = normalizeWorkflowId(commentMatch[1].trim());
+    return isValidWorkflowId(id) ? id : null;
+  }
+
+  // Try workflow-call-id marker (handles workflow_dispatch): <!-- gh-aw-workflow-call-id: owner/repo/my-workflow -->
+  // The call-id has the form "owner/repo/workflow-id"; extract the last non-empty path segment.
+  const callIdMatch = body.match(/<!--\s*gh-aw-workflow-call-id:\s*([^\s>][^>]*?)\s*-->/);
+  if (callIdMatch) {
+    const segments = callIdMatch[1].trim().split("/");
+    const raw = segments[segments.length - 1].trim();
+    if (raw.length === 0) return null;
+    const id = normalizeWorkflowId(raw);
+    return isValidWorkflowId(id) ? id : null;
+  }
+
+  return null;
+}
+
+/**
+ * Strip workflow file extension (.yml, .yaml, .lock.yml) from a workflow identifier.
+ * This ensures we always work with the bare workflow ID (basename without extension).
+ *
+ * @param {string} id - Raw workflow identifier
+ * @returns {string} Bare workflow identifier
+ */
+function normalizeWorkflowId(id) {
+  return id.replace(/\.(lock\.yml|yml|yaml)$/i, "");
+}
+
 module.exports = {
   generateXMLMarker,
   generateWorkflowIdMarker,
   generateWorkflowCallIdMarker,
   getWorkflowIdMarkerContent,
   matchesWorkflowId,
+  isValidWorkflowId,
+  extractWorkflowId,
+  normalizeWorkflowId,
   generateExpiredEntityFooter,
+  getExpiredEntityCautionAlert,
   normalizeCloseOlderKey,
   generateCloseKeyMarker,
   getCloseKeyMarkerContent,

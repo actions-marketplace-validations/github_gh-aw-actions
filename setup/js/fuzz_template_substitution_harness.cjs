@@ -13,6 +13,7 @@ const { isTruthy } = require("./is_truthy.cjs");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const { getErrorMessage } = require("./error_helpers.cjs");
 
 /**
  * Simulates the template rendering logic from interpolate_prompt
@@ -47,7 +48,8 @@ function renderMarkdownTemplate(markdown) {
 function interpolateVariables(content, variables) {
   let result = content;
   for (const [varName, value] of Object.entries(variables)) {
-    const pattern = new RegExp(`\\$\\{${varName}\\}`, "g");
+    const escapedVarName = varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const pattern = new RegExp(`\\$\\{${escapedVarName}\\}`, "g");
     result = result.replace(pattern, value);
   }
   return result;
@@ -61,7 +63,12 @@ function interpolateVariables(content, variables) {
  * @returns {Promise<{result: string, error: string | null, stages: {afterSubstitution: string, afterInterpolation: string, afterTemplate: string}}>} Test result
  */
 async function testTemplateSubstitution(template, substitutions, variables) {
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "fuzz-template-"));
+  let tempDir;
+  try {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "fuzz-template-"));
+  } catch (error) {
+    throw new Error("Failed to create fuzz harness temporary directory", { cause: error });
+  }
   const testFile = path.join(tempDir, "test.txt");
 
   try {
@@ -96,11 +103,13 @@ async function testTemplateSubstitution(template, substitutions, variables) {
     try {
       if (fs.existsSync(testFile)) fs.unlinkSync(testFile);
       if (fs.existsSync(tempDir)) fs.rmdirSync(tempDir);
-    } catch {}
+    } catch {
+      // Best-effort cleanup after the original error.
+    }
 
     return {
       result: "",
-      error: err instanceof Error ? err.message : String(err),
+      error: getErrorMessage(err),
       stages: {
         afterSubstitution: "",
         afterInterpolation: "",
@@ -151,7 +160,7 @@ async function testValueState(value) {
       isTruthyResult: false,
       substitutedValue: "",
       templateRemoved: true,
-      error: err instanceof Error ? err.message : String(err),
+      error: getErrorMessage(err),
     };
   }
 }
@@ -181,7 +190,7 @@ if (require.main === module) {
       process.stdout.write(JSON.stringify(result));
       process.exit(0);
     } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : String(err);
+      const errorMsg = getErrorMessage(err);
       process.stdout.write(
         JSON.stringify({
           result: "",

@@ -2,6 +2,7 @@
 /// <reference types="@actions/github-script" />
 
 const { ERR_API, ERR_CONFIG } = require("./error_codes.cjs");
+const { getErrorMessage } = require("./error_helpers.cjs");
 
 /**
  * Remove the label that triggered this workflow from the issue, pull request, or discussion.
@@ -12,8 +13,6 @@ const { ERR_API, ERR_CONFIG } = require("./error_codes.cjs");
  */
 async function main() {
   const labelNamesJSON = process.env.GH_AW_LABEL_NAMES;
-
-  const { getErrorMessage } = require("./error_helpers.cjs");
 
   if (!labelNamesJSON) {
     core.setFailed(`${ERR_CONFIG}: Configuration error: GH_AW_LABEL_NAMES not specified.`);
@@ -125,7 +124,7 @@ async function main() {
     // Non-fatal: log a warning but do not fail the step.
     // A 404 status means the label is no longer present on the item (e.g., another concurrent
     // workflow run already removed it), which is an expected outcome in multi-workflow setups.
-    const status = error?.status;
+    const status = typeof error === "object" && error !== null && "status" in error ? error.status : undefined;
     if (status === 404) {
       core.info(`Label '${triggerLabel}' is no longer present on the item – already removed by another run.`);
     } else {

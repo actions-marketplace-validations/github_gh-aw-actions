@@ -9,6 +9,7 @@
 const HANDLER_TYPE = "dispatch_workflow";
 
 const { getErrorMessage } = require("./error_helpers.cjs");
+const { globPatternToRegex } = require("./glob_pattern_helpers.cjs");
 const { createAuthenticatedGitHubClient } = require("./handler_auth.cjs");
 const { resolveTargetRepoConfig, parseRepoSlug, validateTargetRepo } = require("./repo_helpers.cjs");
 const { logStagedPreviewInfo } = require("./staged_preview.cjs");
@@ -29,6 +30,8 @@ async function main(config = {}) {
   const awContextWorkflows = new Set(config.aw_context_workflows || []); // Workflows that accept aw_context input
   const githubClient = await createAuthenticatedGitHubClient(config);
   const { defaultTargetRepo, allowedRepos } = resolveTargetRepoConfig(config);
+  const allowedRefPatterns = parseAllowedRefPatterns(config.allowed_refs);
+  const allowedRefRegexes = allowedRefPatterns.map(pattern => globPatternToRegex(pattern, { pathMode: true, caseSensitive: true }));
 
   // Resolve the dispatch destination repository from target-repo config, falling back to context.repo
   const contextRepoSlug = `${context.repo.owner}/${context.repo.repo}`;
@@ -55,7 +58,9 @@ async function main(config = {}) {
   // repo_helpers.cjs for consistent slug validation and glob-pattern matching (e.g. "org/*").
   if (isCrossRepoDispatch) {
     if (allowedRepos.size === 0) {
-      throw new Error(`E004: Cross-repository dispatch to '${resolvedRepoSlug}' is not permitted. No allowlist is configured. Define 'allowed_repos' to enable cross-repository dispatch.`);
+      throw new Error(
+        `E004: Cross-repository dispatch to '${resolvedRepoSlug}' is not permitted. No allowlist is configured. Define 'allowed-repos' in the workflow's 'safe-outputs.dispatch-workflow' section to enable cross-repository dispatch.`
+      );
     }
     const repoValidation = validateTargetRepo(resolvedRepoSlug, contextRepoSlug, allowedRepos);
     if (!repoValidation.valid) {
@@ -100,29 +105,58 @@ async function main(config = {}) {
     }
   };
 
-  // When running in a PR context, GITHUB_REF points to the merge ref (refs/pull/{PR_NUMBER}/merge)
-  // which is not a valid branch ref for dispatching workflows. Instead, we need to use
-  // GITHUB_HEAD_REF which contains the actual PR branch name.
+  // For pull_request events, GITHUB_REF points to a merge ref and GITHUB_HEAD_REF contains
+  // the PR branch. For issue_comment events on PRs, resolve the head branch through the API.
   // For cross-repo dispatch (workflow_call relay), the caller's GITHUB_REF has no meaning on
   // the target repository, so we use the compiler-injected target-ref instead.
-  let ref;
-  if (config["target-ref"]) {
-    // Compiler-injected target ref for cross-repo dispatch (workflow_call relay pattern).
-    // Takes precedence over all environment variables to avoid using the caller's ref.
-    ref = config["target-ref"];
-    core.info(`Using configured target-ref: ${ref}`);
-  } else if (process.env.GITHUB_HEAD_REF) {
-    // We're in a pull_request event, use the PR branch ref
-    ref = `refs/heads/${process.env.GITHUB_HEAD_REF}`;
-    core.info(`Using PR branch ref: ${ref}`);
-  } else if (process.env.GITHUB_REF || context.ref) {
-    // Use GITHUB_REF for non-PR contexts (push, workflow_dispatch, etc.)
-    ref = process.env.GITHUB_REF || context.ref;
-  } else {
+  const resolveDefaultRef = async () => {
+    if (config["target-ref"]) {
+      // Compiler-injected target ref for cross-repo dispatch (workflow_call relay pattern).
+      // Takes precedence over all environment variables to avoid using the caller's ref.
+      const ref = config["target-ref"];
+      core.info(`Using configured target-ref: ${ref}`);
+      return ref;
+    }
+    if (process.env.GITHUB_HEAD_REF) {
+      // We're in a pull_request event, use the PR branch ref
+      const ref = `refs/heads/${process.env.GITHUB_HEAD_REF}`;
+      core.info(`Using PR branch ref: ${ref}`);
+      return ref;
+    }
+    if (!isCrossRepoDispatch && context.eventName === "issue_comment" && context.payload.issue?.pull_request) {
+      const { data: pullRequest } = await githubClient.rest.pulls.get({
+        owner: context.repo.owner,
+        repo: context.repo.repo,
+        pull_number: context.payload.issue.number,
+      });
+      if (!pullRequest?.head?.ref) {
+        throw new Error(`Unable to resolve head ref for pull request #${context.payload.issue.number}`);
+      }
+      const ref = `refs/heads/${pullRequest.head.ref}`;
+      core.info(`Using PR branch ref: ${ref}`);
+      return ref;
+    }
+    if (process.env.GITHUB_REF || context.ref) {
+      // Use GITHUB_REF for non-PR contexts (push, workflow_dispatch, etc.)
+      return process.env.GITHUB_REF || context.ref;
+    }
+
     // Last resort: fetch the repository's default branch
-    ref = await getDefaultBranchRef();
+    const ref = await getDefaultBranchRef();
     core.info(`Using default branch ref: ${ref}`);
-  }
+    return ref;
+  };
+  /** @type {Promise<string> | undefined} */
+  let defaultRefPromise;
+  // Cache the resolved ref so multiple dispatches share a single API lookup, but drop the
+  // cache on failure so a transient error doesn't poison every later dispatch in the run.
+  const getDefaultRef = () => {
+    defaultRefPromise ??= resolveDefaultRef().catch(error => {
+      defaultRefPromise = undefined;
+      throw error;
+    });
+    return defaultRefPromise;
+  };
 
   /**
    * Message handler function that processes a single dispatch_workflow message
@@ -142,7 +176,7 @@ async function main(config = {}) {
 
     processedCount++;
 
-    const workflowName = message.workflow_name;
+    const workflowName = typeof message.workflow_name === "string" ? message.workflow_name.trim() : "";
 
     if (!workflowName || workflowName.trim() === "") {
       core.warning("Workflow name is empty, skipping");
@@ -174,6 +208,36 @@ async function main(config = {}) {
       }
 
       core.info(`Dispatching workflow: ${workflowName}`);
+
+      if (message.ref !== undefined && message.ref !== null && typeof message.ref !== "string") {
+        core.warning(`message.ref must be a string; ignoring non-string value (type: ${typeof message.ref})`);
+      }
+      const outputRef = typeof message.ref === "string" ? message.ref.trim() : "";
+      let ref;
+      if (outputRef) {
+        ref = normalizeRef(outputRef);
+        if (allowedRefRegexes.length === 0) {
+          const error = "message.ref is not allowed unless 'allowed-refs' is configured in safe-outputs.dispatch-workflow";
+          core.warning(error);
+          return {
+            success: false,
+            error,
+          };
+        }
+      } else {
+        ref = await getDefaultRef();
+      }
+      // Enforce allowed-refs for every agent-supplied ref, and for context-derived refs unless
+      // the ref came from the compiler-injected target-ref (which is trusted by construction and
+      // may legitimately point outside the allowlist for cross-repo dispatch).
+      if ((outputRef || !config["target-ref"]) && allowedRefRegexes.length > 0 && !allowedRefRegexes.some(pattern => pattern.test(ref))) {
+        const error = `Ref '${ref}' is not in allowed-refs: ${allowedRefPatterns.join(", ")}`;
+        core.warning(error);
+        return {
+          success: false,
+          error,
+        };
+      }
 
       // Prepare inputs - convert all values to strings as required by workflow_dispatch
       // and resolve any #temporary_id references before dispatching
@@ -227,7 +291,11 @@ async function main(config = {}) {
       }
 
       // Get the workflow file extension from compile-time resolution
-      const extension = workflowFiles[workflowName];
+      let extension = workflowFiles[workflowName];
+      if (!extension && isCrossRepoDispatch) {
+        extension = ".lock.yml";
+        core.info(`Cross-repo workflow "${workflowName}" has no extension mapping; defaulting to ${extension}`);
+      }
       if (!extension) {
         return {
           success: false,
@@ -312,6 +380,54 @@ async function main(config = {}) {
       };
     }
   };
+}
+
+/**
+ * @param {string[]|string|undefined} allowedRefsValue
+ * @returns {string[]}
+ */
+function parseAllowedRefPatterns(allowedRefsValue) {
+  /** @type {string[]} */
+  const refs = [];
+  if (Array.isArray(allowedRefsValue)) {
+    for (const pattern of allowedRefsValue) {
+      if (typeof pattern === "string") {
+        const trimmed = pattern.trim();
+        if (trimmed) {
+          refs.push(normalizeRefPattern(trimmed));
+        }
+      }
+    }
+    return refs;
+  }
+  if (typeof allowedRefsValue === "string") {
+    return allowedRefsValue
+      .split(",")
+      .map(pattern => pattern.trim())
+      .filter(Boolean)
+      .map(normalizeRefPattern);
+  }
+  return refs;
+}
+
+/**
+ * @param {string} refOrBranch
+ * @returns {string}
+ */
+function normalizeRef(refOrBranch) {
+  if (refOrBranch.startsWith("refs/")) return refOrBranch;
+  if (refOrBranch.startsWith("tags/")) return `refs/${refOrBranch}`;
+  return `refs/heads/${refOrBranch}`;
+}
+
+/**
+ * @param {string} pattern
+ * @returns {string}
+ */
+function normalizeRefPattern(pattern) {
+  if (pattern.startsWith("refs/")) return pattern;
+  if (pattern.startsWith("tags/")) return `refs/${pattern}`;
+  return `refs/heads/${pattern}`;
 }
 
 module.exports = { main };

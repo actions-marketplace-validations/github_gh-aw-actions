@@ -13,6 +13,8 @@ const { sanitizeContent } = require("./sanitize_content.cjs");
 const { ERR_VALIDATION } = require("./error_codes.cjs");
 const { parseBoolTemplatable } = require("./templatable.cjs");
 const { resolveTopLevelDiscussionCommentId } = require("./github_api_helpers.cjs");
+const { assembleMarkdownBodyParts } = require("./markdown_body_helpers.cjs");
+const { buildNoopConclusionSummary } = require("./conclusion_summary.cjs");
 
 /**
  * Collect generated asset URLs from safe output jobs
@@ -84,6 +86,29 @@ async function tryAddNeedsReviewLabel(commentRepo) {
   }
 }
 
+/**
+ * Map agent conclusion and assignment error count to a run-failure status string.
+ * @param {string} agentConclusion - The agent job conclusion value
+ * @param {number} assignToAgentErrorCount - Number of assign-to-agent errors
+ * @param {string|undefined} safeOutputsResult - The safe_outputs job result value
+ * @returns {string} Human-readable status text for use in failure messages
+ */
+function getRunFailureStatusText(agentConclusion, assignToAgentErrorCount, safeOutputsResult) {
+  if (safeOutputsResult === "failure") {
+    return "failed to deliver outputs";
+  } else if (agentConclusion === "success" && assignToAgentErrorCount > 0) {
+    return "failed to assign the coding agent";
+  } else if (agentConclusion === "cancelled") {
+    return "was cancelled";
+  } else if (agentConclusion === "skipped") {
+    return "was skipped";
+  } else if (agentConclusion === "timed_out") {
+    return "timed out";
+  } else {
+    return "failed";
+  }
+}
+
 async function main() {
   const commentId = process.env.GH_AW_COMMENT_ID;
   const commentRepo = process.env.GH_AW_COMMENT_REPO;
@@ -92,7 +117,11 @@ async function main() {
   const agentConclusion = process.env.GH_AW_AGENT_CONCLUSION || "failure";
   const detectionConclusion = process.env.GH_AW_DETECTION_CONCLUSION;
   const detectionReason = process.env.GH_AW_DETECTION_REASON || "";
-  const assignToAgentErrorCount = parseInt(process.env.GH_AW_ASSIGNMENT_ERROR_COUNT || "0", 10);
+  const assignToAgentErrorCount = Number(process.env.GH_AW_ASSIGNMENT_ERROR_COUNT || "0");
+  if (!Number.isFinite(assignToAgentErrorCount) || !Number.isSafeInteger(assignToAgentErrorCount) || assignToAgentErrorCount < 0) {
+    throw new Error(`${ERR_VALIDATION}: GH_AW_ASSIGNMENT_ERROR_COUNT must be a non-negative integer`);
+  }
+  const safeOutputsResult = process.env.GH_AW_SAFE_OUTPUTS_RESULT;
 
   const messagesConfig = getMessages();
   const appendOnlyComments = messagesConfig?.appendOnlyComments === true;
@@ -114,6 +143,9 @@ async function main() {
   if (assignToAgentErrorCount > 0) {
     core.info(`Assignment Error Count: ${assignToAgentErrorCount}`);
   }
+  if (safeOutputsResult) {
+    core.info(`Safe Outputs Result: ${safeOutputsResult}`);
+  }
 
   // Load agent output to check for noop messages
   let noopMessages = [];
@@ -130,16 +162,7 @@ async function main() {
   // If it's disabled, and there's no comment to update but we have noop messages, write to step summary.
   if (!appendOnlyComments && !commentId && noopMessages.length > 0) {
     core.info("No comment ID found, writing noop messages to step summary");
-
-    let summaryContent = "## No-Op Messages\n\n";
-    summaryContent += "The following messages were logged for transparency:\n\n";
-
-    if (noopMessages.length === 1) {
-      summaryContent += noopMessages[0];
-    } else {
-      summaryContent += noopMessages.map((msg, idx) => `${idx + 1}. ${msg}`).join("\n");
-    }
-
+    const summaryContent = buildNoopConclusionSummary(noopMessages, { runUrl });
     await core.summary.addRaw(summaryContent).write();
     core.info(`Successfully wrote ${noopMessages.length} noop message(s) to step summary`);
     return;
@@ -176,28 +199,16 @@ async function main() {
   } else if (detectionConclusion && detectionConclusion === "warning") {
     // Detection job produced a warning (continue-on-error mode)
     // Show success message but append caution section with progressive disclosure
-    if (agentConclusion === "success" && assignToAgentErrorCount === 0) {
+    if (agentConclusion === "success" && assignToAgentErrorCount === 0 && safeOutputsResult !== "failure") {
       message = getRunSuccessMessage({
         workflowName,
         runUrl,
       });
     } else {
-      let statusText;
-      if (agentConclusion === "success" && assignToAgentErrorCount > 0) {
-        statusText = "failed to assign the coding agent";
-      } else if (agentConclusion === "cancelled") {
-        statusText = "was cancelled";
-      } else if (agentConclusion === "skipped") {
-        statusText = "was skipped";
-      } else if (agentConclusion === "timed_out") {
-        statusText = "timed out";
-      } else {
-        statusText = "failed";
-      }
       message = getRunFailureMessage({
         workflowName,
         runUrl,
-        status: statusText,
+        status: getRunFailureStatusText(agentConclusion, assignToAgentErrorCount, safeOutputsResult),
       });
     }
     // Build the caution section for detection warning
@@ -206,31 +217,16 @@ async function main() {
       runUrl,
       reason: detectionReason,
     });
-  } else if (agentConclusion === "success" && assignToAgentErrorCount === 0) {
+  } else if (agentConclusion === "success" && assignToAgentErrorCount === 0 && safeOutputsResult !== "failure") {
     message = getRunSuccessMessage({
       workflowName,
       runUrl,
     });
   } else {
-    // Determine status text based on conclusion type
-    let statusText;
-    if (agentConclusion === "success" && assignToAgentErrorCount > 0) {
-      // Agent itself succeeded but one or more agent assignments failed
-      statusText = "failed to assign the coding agent";
-    } else if (agentConclusion === "cancelled") {
-      statusText = "was cancelled";
-    } else if (agentConclusion === "skipped") {
-      statusText = "was skipped";
-    } else if (agentConclusion === "timed_out") {
-      statusText = "timed out";
-    } else {
-      statusText = "failed";
-    }
-
     message = getRunFailureMessage({
       workflowName,
       runUrl,
-      status: statusText,
+      status: getRunFailureStatusText(agentConclusion, assignToAgentErrorCount, safeOutputsResult),
     });
   }
 
@@ -257,6 +253,25 @@ async function main() {
       message += `${url}\n`;
     });
   }
+
+  // Build the generated footer (attribution + XML marker). Appended after sanitization
+  // so that the XML traceability marker is not stripped by sanitizeContent.
+  const workflowSource = process.env.GH_AW_WORKFLOW_SOURCE ?? "";
+  const workflowSourceURL = process.env.GH_AW_WORKFLOW_SOURCE_URL ?? "";
+  const triggeringIssueNumber = context.payload?.issue?.number;
+  const triggeringPRNumber = context.payload?.pull_request?.number;
+  const triggeringDiscussionNumber = context.payload?.discussion?.number;
+  const markdownParts = assembleMarkdownBodyParts({
+    includeFooter: true,
+    workflowName,
+    runUrl,
+    workflowSource,
+    workflowSourceURL,
+    triggeringIssueNumber,
+    triggeringPRNumber,
+    triggeringDiscussionNumber,
+  });
+  const footer = markdownParts.footer;
 
   // Add "needs-review" label when detection produced a warning
   if (detectionConclusion === "warning") {
@@ -309,7 +324,7 @@ async function main() {
               }
             }`;
 
-        const sanitizedMessage = sanitizeContent(message);
+        const sanitizedMessage = sanitizeContent(message) + "\n\n" + footer;
         const variables = replyToId ? { dId: discussionId, body: sanitizedMessage, replyToId } : { dId: discussionId, body: sanitizedMessage };
         const result = await github.graphql(mutation, variables);
         const created = result?.addDiscussionComment?.comment;
@@ -326,7 +341,7 @@ async function main() {
         return;
       }
 
-      const sanitizedMessage = sanitizeContent(message);
+      const sanitizedMessage = sanitizeContent(message) + "\n\n" + footer;
       const response = await github.request("POST /repos/{owner}/{repo}/issues/{issue_number}/comments", {
         owner: repoOwner,
         repo: repoName,
@@ -364,7 +379,7 @@ async function main() {
   // Check if this is a discussion comment (GraphQL node ID format)
   const isDiscussionComment = commentId.startsWith("DC_");
 
-  const sanitizedMessage = sanitizeContent(message);
+  const sanitizedMessage = sanitizeContent(message) + "\n\n" + footer;
 
   try {
     if (isDiscussionComment) {

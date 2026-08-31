@@ -1,23 +1,24 @@
 // @ts-check
-/// <reference types="@actions/github-script" />
 
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 
 const { generateCompactSchema } = require("./generate_compact_schema.cjs");
+const { getErrorMessage } = require("./error_helpers.cjs");
 
 /**
  * Writes large content to a file and returns metadata
  * @param {string} content - The content to write
- * @returns {Object} Object with filename and description
+ * @returns {{ filename: string, description: string }} Object with filename and description
  */
 function writeLargeContentToFile(content) {
   const logsDir = "/tmp/gh-aw/safeoutputs";
 
-  // Ensure directory exists
-  if (!fs.existsSync(logsDir)) {
+  try {
     fs.mkdirSync(logsDir, { recursive: true });
+  } catch (err) {
+    throw new Error(`Failed to create directory ${logsDir}: ${getErrorMessage(err)}`, { cause: err });
   }
 
   // Generate SHA256 hash of content
@@ -27,16 +28,15 @@ function writeLargeContentToFile(content) {
   const filename = `${hash}.json`;
   const filepath = path.join(logsDir, filename);
 
-  // Write content to file
-  fs.writeFileSync(filepath, content, "utf8");
+  try {
+    fs.writeFileSync(filepath, content, "utf8");
+  } catch (err) {
+    throw new Error(`Failed to write file ${filepath}: ${getErrorMessage(err)}`, { cause: err });
+  }
 
-  // Generate compact schema description for jq/agent
   const description = generateCompactSchema(content);
 
-  return {
-    filename: filename,
-    description: description,
-  };
+  return { filename, description };
 }
 
 module.exports = {
